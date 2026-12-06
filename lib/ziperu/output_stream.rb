@@ -102,16 +102,18 @@ module Ziperu
         return new(file_name, **opts) unless block_given?
 
         zos = new(file_name, stream: false, **opts)
-        result =
-          begin
-            yield zos
-          rescue Exception # rubocop:disable Lint/RescueException
-            # The archive is abandoned: the entries written so far must
-            # not learn offsets and sizes from it.
-            zos.abort
-            raise
-          end
-        zos.close
+        begin
+          result = yield zos
+          # Inside the handler too: an append is not over, and can still
+          # fail (a comment too long, a disk that fills), until the
+          # archive is closed.
+          zos.close
+        rescue Exception # rubocop:disable Lint/RescueException
+          # The archive is abandoned: the entries written so far must
+          # not learn offsets and sizes from it.
+          zos.abort
+          raise
+        end
         result
       end
 
@@ -258,12 +260,14 @@ module Ziperu
       entry = @current_entry
       raise Error, 'there is no entry being written to take back' if entry.nil? || !@written.last.equal?(entry)
 
-      discard_writes
       if @deferred
         @deferred = nil
       else
         @writer.rollback_entry
       end
+      # Only now: where the entry cannot be taken back (its first bytes
+      # have gone out on a stream) what was written to it is still owed.
+      discard_writes
       @written.pop
       @stream_names&.delete(entry.name.b)
       @current_entry = nil
@@ -471,6 +475,17 @@ module Ziperu
       self
     end
 
+    # Whether a file entry under 4 GiB, with no `zip64:` of its own, is
+    # written zip64-ready under `settings`. `unsized` is true for one
+    # whose size is not known up front (or that already has the field).
+    # The size estimator asks the same question, so the two cannot differ.
+    def self.zip64_file?(settings, suppressed: false, unsized: false) # :nodoc:
+      return true if settings.write_zip64_support == :always && !suppressed
+      return false if suppressed || !settings.write_zip64_support
+
+      unsized
+    end
+
     private
 
     # Hands the gathered small writes (see `<<`) to the native writer.
@@ -642,10 +657,8 @@ module Ziperu
       return true if entry.size >= ZIP64_SIZE_LIMIT || entry.compressed_size >= ZIP64_SIZE_LIMIT
       return false unless entry.file?
       return entry.zip64 unless entry.zip64.nil?
-      return true if @settings.write_zip64_support == :always && !suppressed
-      return false if suppressed || !@settings.write_zip64_support
 
-      entry.zip64? || !entry.size_known?
+      self.class.zip64_file?(@settings, suppressed: suppressed, unsized: entry.zip64? || !entry.size_known?)
     end
   end
 end

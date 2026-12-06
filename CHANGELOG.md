@@ -4,6 +4,30 @@
 
 Fixed:
 
+- An archive opened with `write: false` could still be rewritten: a
+  setter on one of its entries (`entry.comment = ...`, `name=`, `time=`
+  and the rest) marked it changed, and closing the archive wrote it out.
+  Those setters now raise `Ziperu::Error` at the call, and a commit of a
+  read-only archive writes nothing whatever was changed.
+- `OutputStream#rollback_entry`, refused because the entry's first bytes
+  had already gone out on a stream that cannot seek, dropped what was
+  still buffered for that entry, so the archive came out with the entry
+  short. The data is kept.
+- `File#rename` to a name the entry cannot take (absolute, too long)
+  raised only after the entry had been removed, and the next commit
+  wrote the archive without it. The name is checked first.
+- An append in place that failed while the archive was being finished
+  (an archive comment too long, a disk that filled, a read-back that
+  failed) left the archive without a central directory: the saved one
+  was let go before the last steps. It is now kept until they are done
+  and put back if any fails, and `OutputStream.open(append: true)`
+  abandons the append when closing raises.
+- `OutputStream.estimated_size` with `write_zip64_support: :always`
+  came out short by the zip64 fields every entry is then written with.
+  The estimator and the writer now ask the same question.
+- Committing an append re-read the appended entries in time that grew
+  with the square of the archive: 1,000 entries appended to an archive
+  of 60,000 took 2.5 s to commit and now take 0.35 s.
 - A file whose name was within about twenty bytes of the 255 a name may
   have could be extracted but not replaced: the replacement is written
   beside it under a longer name, which the file system refused (`File

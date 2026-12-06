@@ -167,4 +167,75 @@ class AppendTest < Minitest::Test
     end
     assert_equal [["one.txt", 3], ["big.bin", @big.bytesize], ["two.txt", 3]], names
   end
+
+  # ---- a failure at the very end ----
+
+  def test_an_append_refused_at_close_leaves_the_archive_as_it_was
+    error = assert_raises(ArgumentError) do
+      Ziperu::OutputStream.open(@path, append: true) do |z|
+        z.put_next_entry("two.txt")
+        z.write("two" * 50_000)
+        # Taken here, refused when the archive is finished.
+        z.comment = "c" * 70_000
+      end
+    end
+    assert_match(/archive comment/, error.message)
+    assert_equal @before, File.binread(@path)
+  end
+
+  def test_an_append_that_fails_while_finishing_leaves_the_archive_as_it_was
+    assert_raises(IOError, Ziperu::Error) do
+      Ziperu::OutputStream.open(@path, append: true) do |z|
+        z.put_next_entry("two.txt")
+        z.write(Random.new(6).bytes(300_000))
+        z.put_next_entry("three.txt")
+        z.write("three")
+        z.instance_variable_get(:@writer).fail_finish
+      end
+    end
+    assert_equal @before, File.binread(@path)
+
+    # The same through an archive, which goes on to work.
+    Ziperu::File.open(@path) do |zf|
+      zf.get_output_stream("two.txt") { |o| o.write("two") }
+      spy = Module.new do
+        def finish
+          fail_finish
+          super
+        end
+      end
+      Ziperu::Native::Writer.prepend(spy)
+      begin
+        assert_raises(IOError, Ziperu::Error) { zf.commit }
+      ensure
+        spy.send(:remove_method, :finish)
+      end
+      assert_equal @before, File.binread(@path)
+      zf.commit
+    end
+    Ziperu::File.open(@path) do |zf|
+      assert_equal %w[one.txt big.bin two.txt], zf.entries.map(&:name)
+      assert_equal "two", zf.read("two.txt")
+      assert_equal @big, zf.read("big.bin")
+      assert_empty zf.verify
+    end
+  end
+
+  def test_a_large_append_lists_every_entry_once_and_in_order
+    names = Array.new(300) { |i| "added/#{i}.txt" }
+    Ziperu::File.open(@path) do |zf|
+      names.each { |name| zf.get_output_stream(name) { |o| o.write(name) } }
+      zf.commit
+      assert_equal %w[one.txt big.bin] + names, zf.entries.map(&:name)
+      assert_equal "added/7.txt", zf.read("added/7.txt")
+      assert_same zf.entries[9], zf.find_entry("added/7.txt")
+      # And again, on top of the entries just refreshed.
+      zf.get_output_stream("last.txt") { |o| o.write("last") }
+    end
+    Ziperu::File.open(@path) do |zf|
+      assert_equal %w[one.txt big.bin] + names + ["last.txt"], zf.entries.map(&:name)
+      assert_empty zf.verify
+    end
+    assert_equal @before.byteslice(0, @cdir_start), File.binread(@path).byteslice(0, @cdir_start)
+  end
 end

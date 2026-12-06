@@ -85,4 +85,46 @@ class NonDestructiveTest < Minitest::Test
     assert_equal @before, io.string
     assert_raises(ArgumentError) { Ziperu::File.open_buffer(io, write: File.join(@dir, "x.zip")) {} }
   end
+
+  def test_read_only_refuses_edits_to_an_entry_and_never_writes
+    Ziperu::File.open(@path, write: false) do |zf|
+      entry = zf.get_entry("one.txt")
+      edits = {
+        "comment="            => ["changed"],
+        "name="               => ["uno.txt"],
+        "time="               => [Time.at(0)],
+        "atime="              => [Time.at(0)],
+        "unix_perms="         => [0o600],
+        "compression_method=" => [Ziperu::Entry::STORED],
+        "gp_flags="           => [0]
+      }
+      edits.each do |setter, args|
+        e = assert_raises(Ziperu::Error, setter) { entry.public_send(setter, *args) }
+        assert_match(/read-only/, e.message)
+      end
+      refute entry.dirty?
+      assert_equal "one.txt", entry.name
+      assert_equal "", entry.comment
+      refute zf.commit_required?
+      # Reading is as it was.
+      assert_equal "one", entry.get_input_stream(&:read)
+    end
+    assert_equal @before, File.binread(@path)
+  end
+
+  def test_read_only_holds_at_the_commit_whatever_was_changed
+    Ziperu::File.open(@path, write: false) do |zf|
+      # Past the setters: the state a commit goes by, set from outside.
+      zf.get_entry("one.txt").instance_variable_set(:@dirty, true)
+      zf.instance_variable_set(:@dirty, true)
+      assert zf.commit_required?
+      zf.commit
+    end
+    assert_equal @before, File.binread(@path)
+  end
+
+  def test_an_entry_of_a_writable_archive_is_edited_as_before
+    Ziperu::File.open(@path) { |zf| zf.get_entry("one.txt").comment = "changed" }
+    Ziperu::File.open(@path) { |zf| assert_equal "changed", zf.get_entry("one.txt").comment }
+  end
 end

@@ -72,9 +72,16 @@ class RollbackEntryTest < Minitest::Test
       zos.put_next_entry("a.txt")
       zos << "a"
       assert_raises(Ziperu::Error) { zos.rollback_entry }
+      # The entry stays, and so does what was written to it.
+      zos << "bc"
       zos.put_next_entry("b.txt")
     end
-    assert_equal %w[a.txt b.txt], names(body.to_a.join)
+    bytes = body.to_a.join
+    assert_equal %w[a.txt b.txt], names(bytes)
+    Ziperu::File.open_buffer(bytes) do |zf|
+      assert_equal "abc", zf.read("a.txt")
+      assert_equal "", zf.read("b.txt")
+    end
   end
 
   def test_the_name_can_be_used_again
@@ -133,5 +140,14 @@ class RollbackEntryTest < Minitest::Test
       assert_equal "last", zf.read("last.txt")
       assert_empty zf.verify
     end
+  end
+
+  def test_a_refused_rollback_keeps_what_the_entry_was_given
+    body = Ziperu::OutputStream.body do |zos|
+      zos.put_next_entry("a.txt")
+      zos << "a"
+      assert_raises(Ziperu::Error) { zos.rollback_entry }
+    end
+    Ziperu::File.open_buffer(body.to_a.join) { |zf| assert_equal "a", zf.read("a.txt") }
   end
 end

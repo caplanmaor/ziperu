@@ -336,4 +336,35 @@ class FileMutationTest < Minitest::Test
     assert_equal ["None", "hi", "['crlf.txt', 'dir/', 'dir/bin.dat', 'long.txt', 'renamed.txt', 'src.txt']"],
                  out.lines.map(&:chomp)
   end
+
+  def test_a_rename_that_fails_leaves_the_entry_where_it_was
+    before = Ziperu::File.open(@zip) { |zf| zf.entries.to_h { |e| [e.name, zf.read(e)] } }
+    name = before.keys.first
+    other = before.keys.last
+    refute_equal name, other
+
+    assert_raises(Ziperu::EntryNameError) do
+      Ziperu::File.open(@zip) do |zf|
+        zf.get_output_stream("added.txt") { |o| o.write("an unrelated edit") }
+        begin
+          zf.rename(name, "/#{name}")
+        ensure
+          assert zf.find_entry(name), "the entry is still listed"
+        end
+      end
+    end
+    Ziperu::File.open(@zip) do |zf|
+      assert_equal before.keys + ["added.txt"], zf.entries.map(&:name)
+      assert_equal before[name], zf.read(name)
+    end
+
+    # A name too long for the format, the same.
+    assert_raises(Ziperu::EntryNameError) do
+      Ziperu::File.open(@zip) { |zf| zf.rename(other, "n" * 70_000) }
+    end
+    Ziperu::File.open(@zip) do |zf|
+      assert_equal before.keys + ["added.txt"], zf.entries.map(&:name)
+      assert_equal before[other], zf.read(other)
+    end
+  end
 end

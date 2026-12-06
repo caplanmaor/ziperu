@@ -51,6 +51,18 @@ module Ziperu
 
     alias push <<
 
+    # Puts `fresh` in place of the entries from position `start` on,
+    # which it matches name for name: the same entries, read again. One
+    # pass, where `<<` would look each one up among all the others.
+    def replace_from(start, fresh)
+      fresh.each_with_index do |entry, i|
+        key = to_key(entry)
+        @entry_set[key] = entry if @entry_set[key].equal?(@all[start + i])
+        @all[start + i] = entry
+      end
+      self
+    end
+
     # Adds a record read from an archive. Unlike `<<`, an earlier record
     # of the very same name stays listed (and readable); the lookup by name
     # finds the later one, as rubyzip's does. Names that only share a key

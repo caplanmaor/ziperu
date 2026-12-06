@@ -129,4 +129,39 @@ class SizeEstimatorTest < Minitest::Test
     rack = Ziperu::RailsStreaming.headers("x.zip")
     refute rack.key?("content-length")
   end
+
+  def test_zip64_always_is_counted_as_it_is_written
+    data = { "a" => "x", "dir/b.bin" => Random.new(2).bytes(5000), "empty" => "" }
+    [{ write_zip64_support: :always }, { write_zip64_support: :always, write_extended_timestamps: false },
+     { write_zip64_support: false }, {}].each do |settings|
+      estimate = Ziperu::OutputStream.estimated_size(**settings) do |e|
+        data.each { |n, d| e.add_stored(n, d.bytesize) }
+        e.add_directory("dir/")
+      end
+      sink = Sink.new
+      Ziperu::OutputStream.write_buffer(sink, **settings) do |zos|
+        data.each { |n, d| stored(zos, n, d) }
+        zos.put_next_entry("dir/")
+      end
+      assert_equal sink.bytes, estimate, settings.inspect
+    end
+  end
+
+  def test_zip64_always_with_a_deflated_entry
+    data = "compress me " * 1000
+    once = Ziperu::OutputStream.write_buffer do |z|
+      z.put_next_entry("d.txt")
+      z.write(data)
+    end.string
+    csize = Ziperu::File.open_buffer(once).get_entry("d.txt").compressed_size
+    estimate = Ziperu::OutputStream.estimated_size(write_zip64_support: :always) do |e|
+      e.add_deflated("d.txt", compressed_size: csize, size: data.bytesize)
+    end
+    sink = Sink.new
+    Ziperu::OutputStream.write_buffer(sink, write_zip64_support: :always) do |zos|
+      zos.put_next_entry(Ziperu::Entry.new("", "d.txt", size: data.bytesize))
+      zos.write(data)
+    end
+    assert_equal sink.bytes, estimate
+  end
 end

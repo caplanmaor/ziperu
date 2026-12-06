@@ -133,6 +133,19 @@ struct Append {
     tail_start: u64,
     /// Its bytes, to the end of the file.
     tail: Vec<u8>,
+    /// The archive, for when the writer that held it open is gone.
+    path: String,
+}
+
+impl Append {
+    /// Puts the archive back as it was, through its path: what there is
+    /// to do once finishing has failed and taken the writer with it.
+    fn restore(&self) -> io::Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).open(&self.path)?;
+        file.seek(SeekFrom::Start(self.tail_start))?;
+        file.write_all(&self.tail)?;
+        file.set_len(self.tail_start + self.tail.len() as u64)
+    }
 }
 
 struct State {
@@ -142,6 +155,9 @@ struct State {
     count: usize,
     crypto: Crypto,
     append: Option<Append>,
+    /// Makes `finish` fail once the archive is written: see
+    /// `Writer::fail_finish`.
+    fail_finish: bool,
 }
 
 /// Writes below this many bytes keep the GVL (see `Writer::write`).
@@ -259,6 +275,7 @@ impl Writer {
                 base,
                 tail_start,
                 tail,
+                path,
             });
         }
         Ok(out)
@@ -856,17 +873,40 @@ impl Writer {
     /// what a streamed entry came to.
     pub fn finish(ruby: &Ruby, rb_self: &Self) -> Result<(Option<RString>, RArray), Error> {
         rb_self.check_broken(ruby)?;
-        let (zip, crypto, base) = {
+        let (zip, crypto, append, fail) = {
             let mut state = rb_self.borrow(ruby)?;
             let zip = state.zip.take().ok_or_else(|| closed_error(ruby))?;
-            let base = state.append.take().map_or(0, |a| a.base);
-            (zip, std::mem::take(&mut state.crypto), base)
+            let append = state.append.take();
+            (
+                zip,
+                std::mem::take(&mut state.crypto),
+                append,
+                state.fail_finish,
+            )
         };
-        let (sink, stats) = maybe_without_gvl(rb_self.needs_gvl(), || match zip {
-            Zip::Seekable(zip) => finish_seekable(zip, crypto),
-            Zip::Stream(zip, stats) => finish_stream(zip, *stats),
-        })
-        .rb(ruby)?;
+        let base = append.as_ref().map_or(0, |a| a.base);
+        // The old central directory is kept until all of this has worked:
+        // writing the new one, reading the archive back, patching headers.
+        // A failure anywhere in it has dropped the writer, and with it the
+        // only handle, by the time it is known; the archive is put back
+        // through its path.
+        let outcome = maybe_without_gvl(rb_self.needs_gvl(), || {
+            let done = match zip {
+                Zip::Seekable(zip) => finish_seekable(zip, crypto),
+                Zip::Stream(zip, stats) => finish_stream(zip, *stats),
+            };
+            let done = match done {
+                Ok(_) if fail => Err(ZipError::Io(io::Error::other("finishing was made to fail"))),
+                other => other,
+            };
+            if done.is_err() {
+                if let Some(append) = &append {
+                    let _ = append.restore();
+                }
+            }
+            done
+        });
+        let (sink, stats) = outcome.rb(ruby)?;
         let bytes = match sink {
             Sink::File(_) | Sink::Ruby(_) => None,
             Sink::Memory(c) => Some(ruby.str_from_slice(&c.into_inner())),
@@ -876,6 +916,13 @@ impl Writer {
             out.push(stat.to_vec())?;
         }
         Ok((bytes, out))
+    }
+
+    /// For the tests: the next `finish` fails after it has written the
+    /// archive out, as a full disk or a failing read-back would make it.
+    pub fn fail_finish(ruby: &Ruby, rb_self: &Self) -> Result<(), Error> {
+        rb_self.borrow(ruby)?.fail_finish = true;
+        Ok(())
     }
 
     pub fn is_closed(&self) -> bool {
@@ -962,6 +1009,7 @@ impl State {
             count: 0,
             crypto: Crypto::default(),
             append: None,
+            fail_finish: false,
         }
     }
 }

@@ -26,16 +26,23 @@ module Ziperu
       dirty_fields << field unless dirty_fields.include?(field)
     end
 
+    # Called before a setter changes anything; raises to refuse the edit.
+    def before_edit(_field); end
+
     module ClassMethods # :nodoc:
       def mark_dirty(*symbols) # :nodoc:
-        # Move the original method and call it after we've set the dirty flag.
+        # Move the original method, and set the dirty flag once it has
+        # taken the value: a setter that refuses one changes nothing, and
+        # must not leave the object looking edited.
         symbols.each do |symbol|
           orig_name = "orig_#{symbol}"
           alias_method orig_name, symbol
 
           define_method(symbol) do |param|
+            before_edit(symbol)
+            result = send(orig_name, param)
             mark_dirty!(symbol)
-            send(orig_name, param)
+            result
           end
         end
       end

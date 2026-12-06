@@ -141,6 +141,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     writer.define_method("comment=", method!(writer::Writer::set_comment, 1))?;
     writer.define_method("rollback_entry", method!(writer::Writer::rollback_entry, 0))?;
     writer.define_method("finish", method!(writer::Writer::finish, 0))?;
+    writer.define_method("fail_finish", method!(writer::Writer::fail_finish, 0))?;
     writer.define_method("closed?", method!(writer::Writer::is_closed, 0))?;
 
     Ok(())

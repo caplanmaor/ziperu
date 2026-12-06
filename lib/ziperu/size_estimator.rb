@@ -90,7 +90,8 @@ module Ziperu
       def add_file(name, size, compressed_size)
         fields = default_fields
         name = name.to_s.b
-        large = size >= ZIP64_THRESHOLD || compressed_size >= ZIP64_THRESHOLD
+        large = size >= ZIP64_THRESHOLD || compressed_size >= ZIP64_THRESHOLD ||
+                OutputStream.zip64_file?(@settings)
         offset_large = @data >= ZIP64_THRESHOLD
         @entries += 1
         # The local header, with a zip64 extra for a large entry; the data;

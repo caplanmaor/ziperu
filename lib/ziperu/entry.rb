@@ -200,6 +200,19 @@ module Ziperu
                :fstype=, :gp_flags=, :name=, :size=,
                :unix_gid=, :unix_perms=, :unix_uid=
 
+    # Every setter that edits the entry asks here first, so this is where
+    # an entry of an archive opened with `write: false` refuses.
+    def before_edit(_field = nil) # :nodoc:
+      check_editable!
+    end
+
+    # Raises for an entry of an archive opened read-only.
+    def check_editable! # :nodoc:
+      return unless @zipfile.kind_of?(::Ziperu::File) && @zipfile.read_only?
+
+      raise Error, "#{@zipfile.name} was opened read-only (write: false)"
+    end
+
     # Create a new Ziperu::Entry.
     def initialize(
       zipfile = '', name = '', *legacy,
@@ -356,10 +369,11 @@ module Ziperu
     end
 
     def time=(value, component: :mtime)
+      check_editable!
+      value = DOSTime.from_time(value)
       mark_dirty!(:time=)
       extra.create(:universaltime) unless extra.member?(:universaltime) || extra.member?(:ntfs)
 
-      value = DOSTime.from_time(value)
       setter = component.to_s.end_with?('=') ? component : "#{component}="
       (extra[:universaltime] || extra[:ntfs]).send(setter, value)
       @time = value if component == :mtime
@@ -389,6 +403,7 @@ module Ziperu
     end
 
     def compression_method=(method)
+      check_editable!
       @dirty = true
       @compression_method = (ftype == :directory ? STORED : method)
     end

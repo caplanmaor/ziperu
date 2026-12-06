@@ -9,6 +9,9 @@ module Ziperu
     # new archive is written beside the old one and renamed over it.
     def commit
       return if name.kind_of?(StringIO) || !commit_required?
+      # Whatever was changed, and however: an archive opened with
+      # `write: false` is not written.
+      return if @read_only
 
       appended = write_changes
       # Only now are the changes on disk; until here the entries keep
@@ -113,7 +116,7 @@ module Ziperu
 
       kept = @cdir.entries.first(held)
       kept.each { |e| e.rebind_native(native) }
-      fresh.each { |e| @cdir << e }
+      @cdir.replace_from(held, fresh)
       @native.close
       @native = native
       @dirty = false
