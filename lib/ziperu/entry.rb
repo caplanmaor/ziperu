@@ -181,6 +181,13 @@ module Ziperu
 
     # Validated here rather than when the archive is written, so a bad
     # value fails at the call site (rubyzip writes a corrupt header).
+    # Raises unless an entry may be called `name`. `File#rename` asks
+    # before it moves anything, of whatever kind of entry it holds.
+    def self.check_name(name) # :nodoc:
+      raise EntryNameError, name if name.start_with?('/')
+      raise EntryNameError if name.length > MAX_FIELD_LENGTH
+    end
+
     def name=(name)
       name = name.to_s
       check_name(name)
@@ -1063,8 +1070,7 @@ module Ziperu
     end
 
     def check_name(name) # :nodoc:
-      raise EntryNameError, name if name.start_with?('/')
-      raise EntryNameError if name.length > MAX_FIELD_LENGTH
+      Entry.check_name(name)
     end
 
     def init_from_row(archive, row, zipfile, metadata_encoding, settings, owner)

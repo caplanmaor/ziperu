@@ -398,7 +398,7 @@ module Ziperu
       new_name = new_name.to_path if new_name.respond_to?(:to_path)
       # Before anything is removed: a name the entry cannot take must
       # leave it, and an entry of that name, where they were.
-      found_entry.send(:check_name, new_name.to_s)
+      Entry.check_name(new_name.to_s)
       check_entry_exists(new_name, continue_on_exists_proc, 'rename')
       @cdir.delete(found_entry)
       found_entry.name = new_name

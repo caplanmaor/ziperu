@@ -367,4 +367,20 @@ class FileMutationTest < Minitest::Test
       assert_equal before[other], zf.read(other)
     end
   end
+
+  def test_an_entry_not_yet_written_can_be_renamed
+    Ziperu::File.open(@zip) do |zf|
+      zf.get_output_stream("pending.txt") { |o| o.write("held") }
+      zf.mkdir("pending_dir")
+      zf.rename("pending.txt", "renamed.txt")
+      zf.rename("pending_dir", "renamed_dir")
+      assert_raises(Ziperu::EntryNameError) { zf.rename("renamed.txt", "/renamed.txt") }
+      assert zf.find_entry("renamed.txt")
+    end
+    Ziperu::File.open(@zip) do |zf|
+      assert_equal "held", zf.read("renamed.txt")
+      assert zf.find_entry("renamed_dir/")
+      refute zf.find_entry("pending.txt")
+    end
+  end
 end
