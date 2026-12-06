@@ -667,4 +667,24 @@ class TarExtractTest < Minitest::Test
     extract(archive(entry("a.txt:evil", "payload")), sanitize: :windows)
     assert_equal %w[a.txt_evil], tree
   end
+
+  # ---- names at the limit ----
+
+  def test_a_file_with_a_name_at_the_limit_can_be_replaced
+    skip "the whole path is limited here, not the name" if WINDOWS
+    long = "n" * 255
+    accented = "é" * 127
+    source = archive(pax("path" => long), entry("a", "first"), pax("path" => long), entry("a", "second"),
+                     pax("path" => accented), entry("b", "first"), pax("path" => accented), entry("b", "second"))
+    extract(source)
+
+    assert_equal "second", read(long)
+    assert_equal "second", read(accented)
+    assert_equal [long, accented].sort, tree
+
+    # And one that was there before, when that is allowed.
+    extract(archive(pax("path" => long), entry("a", "third")), on_exists: :overwrite)
+    assert_equal "third", read(long)
+    assert_equal 2, tree.size
+  end
 end

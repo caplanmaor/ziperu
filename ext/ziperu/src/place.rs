@@ -114,6 +114,22 @@ impl Beneath {
     }
 }
 
+/// The longest a file's name may be, in bytes, on the file systems an
+/// archive is extracted to.
+const NAME_MAX: usize = 255;
+
+/// A hidden name for the file that will replace `leaf`. It says which
+/// file it is for as far as there is room: a name near the limit leaves
+/// none for what is added, and has its end cut.
+fn staged_name(leaf: &str, pid: u32, n: u64) -> String {
+    let tail = format!(".ziperu-{pid}-{n}");
+    let mut end = leaf.len().min(NAME_MAX.saturating_sub(1 + tail.len()));
+    while !leaf.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(".{}{tail}", &leaf[..end])
+}
+
 impl Place {
     /// Creates `leaf`, which must not exist yet.
     pub(crate) fn create_new(&self, leaf: &str) -> io::Result<File> {
@@ -133,7 +149,7 @@ impl Place {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         loop {
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let staged = format!(".{leaf}.ziperu-{}-{n}", std::process::id());
+            let staged = staged_name(leaf, std::process::id(), n);
             match self.create_new(&staged) {
                 Ok(file) => return Ok((staged, file)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -313,6 +329,16 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_staged_name_fits_whatever_it_is_for() {
+        assert_eq!(staged_name("a.txt", 7, 3), ".a.txt.ziperu-7-3");
+        for leaf in ["n".repeat(255), "é".repeat(127), "n".repeat(237)] {
+            let staged = staged_name(&leaf, u32::MAX, u64::MAX);
+            assert!(staged.len() <= NAME_MAX, "{} bytes", staged.len());
+            assert!(staged.ends_with(&format!(".ziperu-{}-{}", u32::MAX, u64::MAX)));
+        }
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ziperu-place-{name}-{}", std::process::id()));

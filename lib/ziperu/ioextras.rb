@@ -45,6 +45,17 @@ module Ziperu
         ::Ziperu::RUNNING_ON_WINDOWS && name.to_s.include?(':')
       end
 
+      # A hidden name beside `path` for the file that will replace it, in
+      # the same directory so that the rename is one step. `tag` tells
+      # one from another. The name says which file it is for as far as
+      # the 255 bytes a name may have allow.
+      def staging_path(path, tag)
+        dir, base = ::File.split(path)
+        tail = ".ziperu-#{::Process.pid}-#{tag}"
+        kept = base.byteslice(0, 254 - tail.bytesize).scrub('')
+        ::File.join(dir, ".#{kept}#{tail}")
+      end
+
       # Whether the native core can take `str` as a name or path: it wants
       # valid UTF-8.
       def native_text?(str)

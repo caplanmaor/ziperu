@@ -285,4 +285,24 @@ class ExtractAllNativeTest < Minitest::Test
     assert_match(/as unsafe/, err)
     assert_equal [":$DATA"], streams.call
   end
+
+  def test_a_file_with_a_name_at_the_limit_can_be_overwritten
+    skip "the whole path is limited here, not the name" if Ziperu::RUNNING_ON_WINDOWS
+    long = "n" * 255
+    zip = File.join(@tmp, "long.zip")
+    Ziperu::OutputStream.open(zip) do |z|
+      z.put_next_entry(long)
+      z.write("new")
+    end
+    FileUtils.mkdir_p(@dest)
+    File.write(out(long), "old")
+
+    Ziperu::File.open(zip) { |zf| zf.extract_all(@dest, on_exists: :overwrite) }
+    assert_equal "new", File.read(out(long))
+    # One entry at a time takes the Ruby path, which names its own.
+    File.write(out(long), "old")
+    Ziperu::File.open(zip) { |zf| zf.get_entry(long).extract(destination_directory: @dest, on_exists: :overwrite) }
+    assert_equal "new", File.read(out(long))
+    assert_equal [long], Dir.children(@dest)
+  end
 end

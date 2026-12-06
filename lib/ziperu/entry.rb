@@ -945,7 +945,7 @@ module Ziperu
     # A hidden name beside `path` for its replacement, on the same file
     # system so the rename stays one step.
     def staging_path(path)
-      ::File.join(::File.dirname(path), ".#{::File.basename(path)}.ziperu-#{::Process.pid}-#{rand(1 << 32).to_s(16)}")
+      IOExtras.staging_path(path, rand(1 << 32).to_s(16))
     end
 
     # The entry's data, decompressed, into `os`.

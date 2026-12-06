@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+Fixed:
+
+- A file whose name was within about twenty bytes of the 255 a name may
+  have could be extracted but not replaced: the replacement is written
+  beside it under a longer name, which the file system refused (`File
+  name too long`). That stopped a tar archive listing such a name twice,
+  an extraction with `on_exists: :overwrite` over such a file, and
+  `Ziperu::Tar.create` to an archive so named. The name written beside
+  is now cut to fit. Found by the nightly tar fuzzer.
+
 ## 0.4.0 (2026-11-21)
 
 Added:

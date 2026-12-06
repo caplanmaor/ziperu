@@ -552,4 +552,13 @@ class TarWriterTest < Minitest::Test
     bytes.setbyte(20_000, bytes.getbyte(20_000) ^ 1)
     assert_raises(Ziperu::Error) { rows(StringIO.new(bytes)) }
   end
+
+  def test_an_archive_with_a_name_at_the_limit_is_put_in_place
+    skip "the whole path is limited here, not the name" if Ziperu::RUNNING_ON_WINDOWS
+    name = "#{"a" * 247}.tar.gz"
+    File.write(path(name), "what was there")
+    Ziperu::Tar.create(path(name)) { |tar| tar.add_data("a", "b") }
+    assert_equal [["a", :file, "b"]], rows(path(name))
+    assert_equal [name], Dir.children(@tmp)
+  end
 end

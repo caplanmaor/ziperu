@@ -240,8 +240,7 @@ module Ziperu
       # A name beside the archive's own, in the same directory so that the
       # rename at the end cannot cross a file system.
       def staging_path
-        dir, base = ::File.split(@path)
-        ::File.join(dir, ".#{base}.ziperu-#{::Process.pid}-#{::SecureRandom.hex(8)}")
+        IOExtras.staging_path(@path, ::SecureRandom.hex(8))
       end
 
       # A name as the archive takes it: not empty, no NUL, and no slash at
