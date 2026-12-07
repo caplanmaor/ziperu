@@ -24,7 +24,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # The nightly run is for what a push does not cover (GC stress,
+        # the fuzzers, the next Ruby), all of it on Linux. The commit has
+        # passed on macOS and Windows already, and a macOS runner that
+        # never arrives turns the night red for nothing.
+        os: ${{ fromJSON(github.event_name == 'schedule' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest", "windows-latest"]') }}
         # The oldest Ruby promised (best effort), and the supported ones'
         # ends; see the README's table.
         ruby: ["3.1", "3.4", "4.0"]
