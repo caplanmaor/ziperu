@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Fixed:
+
+- An exception raised from another thread (a `Timeout`, `Thread#raise`)
+  that arrived just as a process made its first archive, entry reader or
+  writer aborted the process with a `fatal` error, where it should have
+  been raised as any other. The native types found their Ruby classes on
+  first use, with a call the exception could land in; they now do so
+  when the extension is loaded. Found by the nightly GC-stress run.
+
 ## 0.4.1 (2026-12-06)
 
 Fixed:

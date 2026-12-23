@@ -24,7 +24,7 @@ mod test_rng;
 mod writer;
 mod zipcrypto;
 
-use magnus::{function, method, prelude::*, Error, Ruby};
+use magnus::{function, method, prelude::*, Error, Ruby, TypedData};
 
 #[magnus::init(name = "ziperu")]
 fn init(ruby: &Ruby) -> Result<(), Error> {
@@ -143,6 +143,17 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     writer.define_method("finish", method!(writer::Writer::finish, 0))?;
     writer.define_method("fail_finish", method!(writer::Writer::fail_finish, 0))?;
     writer.define_method("closed?", method!(writer::Writer::is_closed, 0))?;
+
+    // A wrapped type finds its class the first time one is made, with a
+    // call into Ruby that an exception from another thread (a Timeout,
+    // `Thread#raise`) can land in, and that lookup does not expect to
+    // fail: the process would abort. Here nothing can interrupt it.
+    archive::Archive::class(ruby);
+    reader::EntryReader::class(ruby);
+    stream::StreamReader::class(ruby);
+    tar::TarReader::class(ruby);
+    tar_writer::TarWriter::class(ruby);
+    writer::Writer::class(ruby);
 
     Ok(())
 }
