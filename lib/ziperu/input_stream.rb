@@ -60,7 +60,11 @@ module Ziperu
       @current_entry = nil
       if streaming && self.class.pipe_like?(context)
         IOExtras.binmode(context)
-        @stream = Native::StreamReader.open(context, decrypter&.password&.b, enforce_size)
+        # The limits go in too: an entry the core has to decode whole
+        # (anything but Stored and Deflated, or encrypted) is held to them
+        # there, before any of it is in memory.
+        @stream = Native::StreamReader.open(context, decrypter&.password&.b, enforce_size,
+                                            @settings.max_entry_size, @settings.max_compression_ratio&.to_f)
         @stream_entries = 0
         @stream_total = 0
         @owns_archive = false
@@ -96,12 +100,26 @@ module Ziperu
       # listing, since the native core addresses only the last of each name
       # by index; every record is yielded, as rubyzip's walk of the local
       # headers would.
-      @records = @archive.entries if @archive&.duplicate_names?
+      @records, @record_at = self.class.records_of(@archive) if @archive&.duplicate_names?
       @next_index = offset.zero? || @archive.nil? ? 0 : index_at_offset(offset)
       return unless @next_index.nil?
 
       @archive.close
       raise Error, "no entry starts at offset #{offset} (Zip local header magic not found)"
+    end
+
+    # The listing of `archive`, one with several records under a name,
+    # and where in it the record at each header offset is. Kept with the
+    # archive: every entry read opens a stream on it, and reading the
+    # listing again each time made reading them all quadratic.
+    def self.records_of(archive) # :nodoc:
+      kept = archive.instance_variable_get(:@ziperu_records)
+      return kept if kept
+
+      records = archive.entries
+      at = {}
+      records.each_with_index { |meta, i| at[meta[:header_offset]] ||= i }
+      archive.instance_variable_set(:@ziperu_records, [records, at].freeze)
     end
 
     # Close this InputStream. All further IO will raise an IOError.
@@ -169,7 +187,7 @@ module Ziperu
       @current_entry = entry
       @next_index =
         if @records
-          at = @records.index { |meta| meta[:header_offset] == entry.local_header_offset }
+          at = @record_at[entry.local_header_offset]
           at && (at + 1)
         else
           entry.index + 1
@@ -451,7 +469,7 @@ module Ziperu
 
     # Nil when no entry starts there, which reads as "no more entries".
     def index_at_offset(offset)
-      return @records.index { |meta| meta[:header_offset] == offset } if @records
+      return @record_at[offset] if @records
 
       found = @archive.entries.find { |meta| meta[:header_offset] == offset }
       found && found[:index]

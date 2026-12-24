@@ -89,7 +89,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     reader.define_method("close", method!(reader::EntryReader::close, 0))?;
 
     let stream = native.define_class("StreamReader", ruby.class_object())?;
-    stream.define_singleton_method("open", function!(stream::StreamReader::new, 3))?;
+    stream.define_singleton_method("open", function!(stream::StreamReader::new, 5))?;
     stream.define_method("next_entry", method!(stream::StreamReader::next_entry, 0))?;
     stream.define_method("read", method!(stream::StreamReader::read, 1))?;
     stream.define_method("eof?", method!(stream::StreamReader::is_eof, 0))?;
@@ -154,6 +154,8 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     tar::TarReader::class(ruby);
     tar_writer::TarWriter::class(ruby);
     writer::Writer::class(ruby);
+    // The same goes for the exception classes.
+    errors::resolve(ruby);
 
     Ok(())
 }

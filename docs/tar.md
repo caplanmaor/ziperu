@@ -5,7 +5,7 @@ compressed with gzip, zstd, xz or bzip2. Nothing here is in rubyzip; the
 code lives under `Ziperu::Tar`.
 
 ```ruby
-Ziperu.extract(upload, "out", **Ziperu::Limits::UPLOAD)   # a zip or a tar
+Ziperu.extract(upload, "out")   # a zip or a tar, under Limits::UPLOAD
 
 Ziperu::Tar.extract_all("release.tar.gz", "src", strip_components: 1)
 
@@ -121,7 +121,11 @@ What is particular to tar:
   as GNU tar and Python do.
 
 There is no `threads:` (the archive is one stream), no `junk_paths:` and
-no `extraction_plan` for tar.
+no `extraction_plan` for tar. `Ziperu.audit` says what an extraction
+would refuse without making one, `extract_all` returns what it left out,
+and `unsafe: :raise` refuses an archive with anything unsafe in it: up
+front when it can be read twice (a path, an IO that seeks), at the entry
+when it comes from a pipe.
 
 ## Limits
 

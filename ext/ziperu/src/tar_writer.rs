@@ -32,7 +32,7 @@ use magnus::{
 };
 
 use crate::errors::{busy_error, io_error, ERROR};
-use crate::gvl::maybe_without_gvl;
+use crate::gvl::{maybe_without_gvl, maybe_without_gvl_regardless};
 use crate::source::ruby_io_error;
 
 const BLOCK: usize = 512;
@@ -301,6 +301,13 @@ enum Fail {
     Open(io::Error),
     /// The caller broke the format's terms; the archive cannot go on.
     Usage(String),
+}
+
+impl<T> crate::gvl::Interrupt for Result<T, Fail> {
+    fn interrupted() -> Self {
+        // `Open`: nothing was written, so the archive can go on.
+        Err(Fail::Open(crate::gvl::unstarted()))
+    }
 }
 
 impl From<io::Error> for Fail {
@@ -600,8 +607,11 @@ impl TarWriter {
         let Some(state) = state else {
             return Ok(());
         };
-        let outcome = maybe_without_gvl(rb_self.io.is_some(), || state.finish());
-        outcome.map_err(|fail| rb_self.raise(ruby, fail))
+        // Closing is done whatever is waiting for the thread: the state
+        // is already taken, and an archive left without its end is lost.
+        let outcome = maybe_without_gvl_regardless(rb_self.io.is_some(), || state.finish());
+        outcome.map_err(|fail| rb_self.raise(ruby, fail))?;
+        crate::gvl::raise_pending()
     }
 
     /// Lets go of the output without ending the archive: what follows a

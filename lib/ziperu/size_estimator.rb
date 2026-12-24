@@ -63,9 +63,12 @@ module Ziperu
       def add_directory(name)
         fields = default_fields
         name = name.to_s.b
+        # Past 4 GiB its central record has a zip64 extra for the offset,
+        # as a file's has.
+        zip64_extra = @data >= ZIP64_THRESHOLD ? EXTRA_FIELD_HEADER + 8 : 0
         @entries += 1
         @data += LOCAL_HEADER + name.bytesize + fields
-        @central += CENTRAL_HEADER + name.bytesize + fields
+        @central += CENTRAL_HEADER + name.bytesize + fields + zip64_extra
         self
       end
 

@@ -29,7 +29,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 use crate::archive::Archive;
 use crate::entry_options::{utf8_name, utf8_text, EntryOptions};
 use crate::errors::{busy_error, zip_error, IntoRuby, NATIVE_DUPLICATE_ENTRY_ERROR};
-use crate::gvl::maybe_without_gvl;
+use crate::gvl::{maybe_without_gvl, maybe_without_gvl_regardless};
 use crate::rb::bytes_of;
 use crate::sink::{RubyOut, Sink, TailBuf, BUF_SIZE, PATCH_BUF_SIZE};
 use crate::stream_stats::{Begun, Counting, EntryStats, StreamStats};
@@ -853,9 +853,9 @@ impl Writer {
             // no header patch of the entry may land on the next one.
             state.crypto.pending = None;
             state.crypto.patches.retain(|p| p.index != index);
-            maybe_without_gvl(rb_self.needs_gvl(), || discard_last(w)).rb(ruby)?;
+            maybe_without_gvl_regardless(rb_self.needs_gvl(), || discard_last(w)).rb(ruby)?;
             state.count = index;
-            Ok(())
+            crate::gvl::raise_pending()
         })
     }
 
@@ -889,8 +889,10 @@ impl Writer {
         // writing the new one, reading the archive back, patching headers.
         // A failure anywhere in it has dropped the writer, and with it the
         // only handle, by the time it is known; the archive is put back
-        // through its path.
-        let outcome = maybe_without_gvl(rb_self.needs_gvl(), || {
+        // through its path. It runs whatever is waiting for the thread:
+        // the writer is already taken, and skipping this would leave the
+        // archive neither finished nor put back.
+        let outcome = maybe_without_gvl_regardless(rb_self.needs_gvl(), || {
             let done = match zip {
                 Zip::Seekable(zip) => finish_seekable(zip, crypto),
                 Zip::Stream(zip, stats) => finish_stream(zip, *stats),
@@ -907,6 +909,9 @@ impl Writer {
             done
         });
         let (sink, stats) = outcome.rb(ruby)?;
+        // An exception met on the way is raised now rather than at some
+        // later call that has nothing to do with it.
+        crate::gvl::raise_pending()?;
         let bytes = match sink {
             Sink::File(_) | Sink::Ruby(_) => None,
             Sink::Memory(c) => Some(ruby.str_from_slice(&c.into_inner())),
@@ -974,7 +979,7 @@ impl Writer {
     /// written over its bytes. Best effort; the error that brought us here
     /// is the one reported.
     fn withdraw(needs_gvl: bool, state: &mut State, zip: &mut Zip) {
-        let _ = maybe_without_gvl(needs_gvl, || match zip {
+        let _ = maybe_without_gvl_regardless(needs_gvl, || match zip {
             Zip::Seekable(w) => discard_last(w),
             Zip::Stream(w, _) => w.abort_file(),
         });

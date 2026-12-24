@@ -218,19 +218,27 @@ module Ziperu
     )
       check_open!
 
-      new_entry =
-        if entry_name.kind_of?(Entry) || entry_name.kind_of?(StreamableStream)
-          entry_name
-        else
-          Entry.new(
-            @file_name, entry_name.to_s, comment: comment, extra: extra,
-            compression_method: compression_method, compression_level: level || @settings.default_compression,
-            zip64: zip64,
-            settings: @settings
-          )
-        end
+      begin
+        new_entry =
+          if entry_name.kind_of?(Entry) || entry_name.kind_of?(StreamableStream)
+            entry_name
+          else
+            Entry.new(
+              @file_name, entry_name.to_s, comment: comment, extra: extra,
+              compression_method: compression_method, compression_level: level || @settings.default_compression,
+              zip64: zip64,
+              settings: @settings
+            )
+          end
 
-      init_next_entry(new_entry)
+        init_next_entry(new_entry)
+      rescue Exception # rubocop:disable Lint/RescueException
+        # The entry before is over all the same: what is written next was
+        # meant for the one that could not be begun, and must not land in
+        # that one.
+        end_current_entry
+        raise
+      end
       @written << new_entry
       @current_entry = new_entry
     end
@@ -328,7 +336,11 @@ module Ziperu
     # pool), the native archive it is copied raw from as it is (runs of
     # those go in one call), or :one (by itself).
     def put_kind(entry, parallel)
-      return :from_disk if parallel && entry.write_plan == :restream && entry.file? && !entry.filepath.nil?
+      # Not an entry rewritten through `get_output_stream`: it is still
+      # the entry `add` made, path and all, but its data is what was
+      # written to the stream.
+      return :from_disk if parallel && entry.write_plan == :restream && entry.file? &&
+                           !entry.filepath.nil? && !entry.kind_of?(StreamableStream)
       return entry.archive if entry.plain_raw_copy?
 
       :one
@@ -497,6 +509,20 @@ module Ziperu
       # again by the next flush.
       @gathered = nil
       @writer.write(gathered)
+    end
+
+    # Closes the entry in progress to further writes, with what was
+    # gathered for it written if it can be.
+    def end_current_entry
+      return if @current_entry.nil?
+
+      begin
+        start_deferred
+        flush_writes
+      rescue StandardError
+        discard_writes
+      end
+      @current_entry = nil
     end
 
     # Drops the gathered small writes, which belong to the entry being

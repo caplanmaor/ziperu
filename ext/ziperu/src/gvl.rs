@@ -35,10 +35,11 @@ mod slots {
     use super::{RefCell, Token};
     thread_local! {
         pub(super) static TOKEN: RefCell<Token> = const { RefCell::new(None) };
-        /// An exception that handling routine interrupts raised, for
-        /// `errors::interrupted` to raise in its place. It is the thread's
-        /// `$!` meanwhile, which keeps it alive.
-        pub(super) static RAISED: RefCell<Option<magnus::Error>> = const { RefCell::new(None) };
+        /// An exception that asking about interrupts raised, for
+        /// `errors::interrupted` to raise in its place. It is in no queue
+        /// of Ruby's and on no stack meanwhile, so it is held rooted: the
+        /// GC would otherwise free it, and raising it later crashed.
+        pub(super) static RAISED: RefCell<Option<crate::source::RubyError>> = const { RefCell::new(None) };
     }
 }
 use slots::{RAISED, TOKEN};
@@ -58,6 +59,19 @@ impl fmt::Display for Cancelled {
 }
 
 impl std::error::Error for Cancelled {}
+
+/// The error of a call given up before any of it ran, an exception
+/// having been waiting for the thread: whatever it works on is as it was.
+#[derive(Debug)]
+pub struct Unstarted;
+
+impl fmt::Display for Unstarted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("interrupted")
+    }
+}
+
+impl std::error::Error for Unstarted {}
 
 /// This thread's cancellation flag, to hand to threads it spawns.
 pub fn token() -> Token {
@@ -98,7 +112,13 @@ pub fn check() -> io::Result<()> {
 
 /// Whether `err` is a loop giving up because its call was asked to stop.
 pub fn is_cancelled(err: &io::Error) -> bool {
-    err.get_ref().is_some_and(|e| e.is::<Cancelled>())
+    err.get_ref()
+        .is_some_and(|e| e.is::<Cancelled>() || e.is::<Unstarted>())
+}
+
+/// Whether `err` is a call given up before it ran at all.
+pub fn is_unstarted(err: &io::Error) -> bool {
+    err.get_ref().is_some_and(|e| e.is::<Unstarted>())
 }
 
 /// A reader that stops with `Cancelled` once its call has been asked to.
@@ -113,6 +133,7 @@ impl<R: Read> Read for Cancellable<R> {
 
 struct Call<F, R> {
     f: Option<F>,
+    token: Token,
     out: Option<ThreadResult<R>>,
 }
 
@@ -121,8 +142,9 @@ unsafe extern "C" fn trampoline<F: FnOnce() -> R, R>(data: *mut c_void) -> *mut 
     // outlives this call.
     let call = unsafe { &mut *(data as *mut Call<F, R>) };
     let f = call.f.take().expect("trampoline runs once");
+    let token = call.token.clone();
     // A panic must not unwind through the C frame of the Ruby VM.
-    call.out = Some(catch_unwind(AssertUnwindSafe(f)));
+    call.out = Some(catch_unwind(AssertUnwindSafe(|| with_token(token, f))));
     null_mut()
 }
 
@@ -142,17 +164,70 @@ unsafe extern "C" fn unblock(data: *mut c_void) {
     flag.store(true, Ordering::Release);
 }
 
+/// What a call returns when it is given up before it began, because an
+/// exception is waiting for the thread: an error that `errors` turns
+/// into that exception (`Unstarted` inside it).
+pub trait Interrupt {
+    fn interrupted() -> Self;
+}
+
+/// The io error of a call that did not run.
+pub fn unstarted() -> io::Error {
+    io::Error::other(Unstarted)
+}
+
+impl<T> Interrupt for io::Result<T> {
+    fn interrupted() -> Self {
+        Err(unstarted())
+    }
+}
+
+impl<T> Interrupt for zip::result::ZipResult<T> {
+    fn interrupted() -> Self {
+        Err(zip::result::ZipError::Io(unstarted()))
+    }
+}
+
 /// Runs `f` with the GVL released and returns its result. `f` must not
 /// touch the Ruby heap (no `Value`, no `RString` slice, no `Ruby` handle).
 /// A panic inside `f` is re-raised on this side of the FFI boundary. If
 /// Ruby interrupts the thread meanwhile, `cancelled()` turns true inside
 /// `f`, whose loops should then wind up with `Cancelled`.
-pub fn without_gvl<F: FnOnce() -> R, R>(f: F) -> R {
+///
+/// With an exception already waiting for the thread, `f` is not run at
+/// all: not every `f` has a loop that would notice, and one that ran to
+/// its end used to leave the exception unraised.
+pub fn without_gvl<F: FnOnce() -> R, R: Interrupt>(f: F) -> R {
+    if exception_held() {
+        return R::interrupted();
+    }
+    released(f).unwrap_or_else(|_| R::interrupted())
+}
+
+/// `without_gvl` for work that must be done whatever is waiting: putting
+/// an archive back, closing one. An exception met on the way stays held
+/// for `raise_pending`, or for the next call to give up for.
+pub fn without_gvl_regardless<F: FnOnce() -> R, R>(f: F) -> R {
+    match released(f) {
+        Ok(r) => r,
+        // Here, with the GVL held and nothing to cancel it.
+        Err(f) => with_token(None, f),
+    }
+}
+
+/// Whether an exception taken off Ruby's queue is still waiting here.
+fn exception_held() -> bool {
+    RAISED.with(|r| r.borrow().is_some())
+}
+
+/// Releases the GVL for `f`. `Err(f)` when an exception is waiting for
+/// the thread, with `f` not run.
+fn released<F: FnOnce() -> R, R>(f: F) -> Result<R, F> {
     let flag = Arc::new(AtomicBool::new(false));
     let token = Some(Arc::clone(&flag));
-    let run = move || with_token(token, f);
     let mut call = Call {
-        f: Some(run),
+        f: Some(f),
+        token,
         out: None,
     };
     // The `2` variant matters: plain `rb_thread_call_without_gvl` checks for pending interrupts on
@@ -180,27 +255,24 @@ pub fn without_gvl<F: FnOnce() -> R, R>(f: F) -> R {
         // `f` with the GVL held then would make it impossible to
         // interrupt and keep every other thread waiting. So: with an
         // exception queued for this thread (`Thread#raise`, `Timeout`,
-        // Ctrl-C), `f` runs already cancelled, stops at its first check,
-        // and the exception is raised the usual way (`errors::interrupted`,
-        // or Ruby's next check). Otherwise Ruby handles what is pending and
-        // the GVL is released on another try.
+        // Ctrl-C), `f` is handed back unrun, and the exception is raised
+        // the usual way (`errors::interrupted`). Otherwise Ruby handles
+        // what is pending and the GVL is released on another try.
         if exception_pending() {
-            flag.store(true, Ordering::Release);
-            return run();
+            return Err(run);
         }
         refusals += 1;
         if refusals > MAX_REFUSALS {
             // Refused again and again: run it here, as it always could.
-            return run();
+            return Ok(with_token(call.token.take(), run));
         }
         if !handle_routine_interrupts() {
-            flag.store(true, Ordering::Release);
-            return run();
+            return Err(run);
         }
         call.f = Some(run);
     }
     match call.out.take().expect("trampoline ran") {
-        Ok(r) => r,
+        Ok(r) => Ok(r),
         Err(panic) => resume_unwind(panic),
     }
 }
@@ -225,7 +297,7 @@ fn exception_pending() -> bool {
     {
         Ok(pending) => pending,
         Err(raised) => {
-            RAISED.with(|r| *r.borrow_mut() = Some(raised));
+            hold(raised);
             true
         }
     }
@@ -243,7 +315,7 @@ fn handle_routine_interrupts() -> bool {
     match check_ints(&ruby) {
         Ok(()) => true,
         Err(e) => {
-            RAISED.with(|r| *r.borrow_mut() = Some(e));
+            hold(e);
             false
         }
     }
@@ -263,17 +335,46 @@ pub fn check_ints(ruby: &magnus::Ruby) -> Result<(), magnus::Error> {
     .map(|_| ())
 }
 
-/// The exception `handle_routine_interrupts` caught, if any; taken.
+/// Keeps an exception that came off Ruby's queue, rooted, until it is
+/// raised. One already held stays: it came first.
+fn hold(raised: magnus::Error) {
+    RAISED.with(|r| {
+        let mut slot = r.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(crate::source::RubyError::new(raised));
+        }
+    });
+}
+
+/// The exception held, if any; taken.
 pub fn take_raised() -> Option<magnus::Error> {
-    RAISED.with(|r| r.borrow_mut().take())
+    RAISED
+        .with(|r| r.borrow_mut().take())
+        .map(crate::source::RubyError::into_error)
+}
+
+/// The exception held, as the error to return: for after work that had
+/// to be done regardless (`without_gvl_regardless`).
+pub fn raise_pending() -> Result<(), magnus::Error> {
+    take_raised().map_or(Ok(()), Err)
 }
 
 /// `without_gvl` unless the work needs the interpreter (a Ruby-backed
 /// source), in which case `f` simply runs inline.
-pub fn maybe_without_gvl<F: FnOnce() -> R, R>(needs_gvl: bool, f: F) -> R {
+pub fn maybe_without_gvl<F: FnOnce() -> R, R: Interrupt>(needs_gvl: bool, f: F) -> R {
     if needs_gvl {
         f()
     } else {
         without_gvl(f)
+    }
+}
+
+/// `without_gvl_regardless`, or inline for work that needs the
+/// interpreter.
+pub fn maybe_without_gvl_regardless<F: FnOnce() -> R, R>(needs_gvl: bool, f: F) -> R {
+    if needs_gvl {
+        f()
+    } else {
+        without_gvl_regardless(f)
     }
 }

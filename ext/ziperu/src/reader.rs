@@ -324,7 +324,10 @@ impl EntryReader {
             }
         };
         let pos = pos.min(size);
-        inner.raw = Some((data_start + pos, data_start + size));
+        inner.raw = Some((
+            data_start.saturating_add(pos),
+            data_start.saturating_add(size),
+        ));
         inner.consumed = pos;
         rb_self.partial.set(None);
         inner.pending.clear();
@@ -481,7 +484,9 @@ impl EntryReader {
         if inner.raw.is_some() {
             return Self::read_raw(ruby, &mut inner, maxlen);
         }
-        let remaining = inner.size.map_or(u64::MAX, |s| s - inner.consumed);
+        let remaining = inner
+            .size
+            .map_or(u64::MAX, |s| s.saturating_sub(inner.consumed));
         let want = match maxlen {
             Some(n) => (n as u64).min(remaining),
             None => remaining,
@@ -489,7 +494,7 @@ impl EntryReader {
 
         // This read reaches the declared size: one more byte would mean the
         // header lied, so probe for it.
-        let probe = inner.size == Some(inner.consumed + want);
+        let probe = inner.consumed.checked_add(want) == inner.size && inner.size.is_some();
         // Releasing the GVL costs about as much as inflating a few KiB, so
         // tiny reads (`getc`, `each_byte`) keep it.
         let keep_gvl = inner.needs_gvl || want < INLINE_READ;

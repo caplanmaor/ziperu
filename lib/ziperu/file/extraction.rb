@@ -44,12 +44,34 @@ module Ziperu
     # itself (`unzip -j`); `sanitize: :windows` rewrites names that Windows
     # refuses (`<>:"|?*`, control characters, a trailing dot or space,
     # `CON`, `NUL` and the like) so the archive extracts there at all.
-    EXTRACT_ALL_OPTIONS = %i[symlinks progress threads on_exists exclude junk_paths sanitize].freeze # :nodoc:
+    #
+    # `unsafe:` says what to do about an entry that cannot be extracted
+    # safely (a name that leaves the destination, a link on the way, a
+    # symlink that points outside): `:skip` (the default) leaves it out
+    # with a warning and goes on; `:raise` refuses the whole archive with
+    # `Ziperu::UnsafeArchiveError` before anything is written. What was
+    # left out either way is in `last_extraction`.
+    #
+    # `allow:`, `max_depth:`, `max_name_length:` and `nested_archives:`
+    # say what the caller will take, as for `Ziperu.extract`: an entry
+    # they turn away is left out, and counts as unsafe.
+    EXTRACT_ALL_OPTIONS = (%i[symlinks progress threads on_exists exclude junk_paths sanitize unsafe] +
+                           Rules::OPTIONS).freeze # :nodoc:
 
     def extract_all(destination_directory = '.', symlinks: :skip, progress: nil, threads: 1,
-                    on_exists: nil, exclude: nil, junk_paths: false, sanitize: nil, &block)
-      targets = ExtractionPlan.new(@cdir.writable_entries, exclude: exclude, junk_paths: junk_paths,
-                                                            sanitize: sanitize).targets
+                    on_exists: nil, exclude: nil, junk_paths: false, sanitize: nil, unsafe: :skip, **rules, &block)
+      strict = ExtractionPlan.strict?(unsafe)
+      rules = ExtractionPlan.rules_from(rules)
+      plan = ExtractionPlan.new(@cdir.writable_entries, exclude: exclude, junk_paths: junk_paths, sanitize: sanitize,
+                                                        rules: rules)
+      targets = plan.targets
+      result = @last_extraction = ExtractionResult.new(:zip, strict: strict)
+      result.count(targets.size)
+      if strict
+        found = plan.unsafe_findings(destination_directory, symlinks: symlinks)
+        result.refuse(found) unless found.empty?
+      end
+      targets = turn_away(targets, rules, result) if rules
       report = progress_reporter(progress, targets.size)
 
       # With no block to consult about paths already taken (the policy
@@ -57,7 +79,7 @@ module Ziperu
       # qualifying entry in one call; the rest take the per-entry path.
       policy = on_exists || (@settings.on_exists_proc ? :overwrite : :raise)
       slow = if block.nil? && !@restore_ownership
-               extract_all_native(targets, destination_directory, report, threads, policy)
+               extract_all_native(targets, destination_directory, report, threads, policy, result)
              else
                targets
              end
@@ -65,17 +87,24 @@ module Ziperu
       slow.each do |entry, target|
         if entry.symlink? && symlinks != :create
           warn "WARNING: skipped symlink '#{entry.name}' during extract_all."
+          result.skip(entry.name, :symlink)
         else
-          entry.extract(target, destination_directory:     destination_directory,
-                                create_parent_directories: true,
-                                symlinks:                  symlinks,
-                                on_exists:                 on_exists, &block)
+          entry.extract_recording(result, target, destination_directory:     destination_directory,
+                                                  create_parent_directories: true,
+                                                  symlinks:                  symlinks,
+                                                  on_exists:                 on_exists, &block)
         end
         report.call(entry)
       end
 
       self
     end
+
+    # What the last `extract_all` on this archive left out, as a
+    # Ziperu::ExtractionResult; nil before the first. After one that
+    # `unsafe: :raise` refused, it holds what the archive was refused for.
+    # Not in rubyzip.
+    attr_reader :last_extraction
 
     # What `extract_all(destination_directory, **options)` would do, entry
     # by entry, without writing anything: one ExtractionPlan::Item per
@@ -91,8 +120,16 @@ module Ziperu
     # The disk is only looked at: whether something is already at each
     # path, and whether a link is on the way. Not in rubyzip.
     def extraction_plan(destination_directory = '.', symlinks: :skip, exclude: nil, junk_paths: false,
-                        sanitize: nil)
-      ExtractionPlan.new(@cdir.writable_entries, exclude: exclude, junk_paths: junk_paths, sanitize: sanitize)
+                        sanitize: nil, **rules)
+      plan_for(destination_directory, symlinks: symlinks, exclude: exclude, junk_paths: junk_paths,
+                                      sanitize: sanitize, rules: ExtractionPlan.rules_from(rules))
+    end
+
+    # `extraction_plan`, given the rules as a Rules.
+    def plan_for(destination_directory, symlinks: :skip, exclude: nil, junk_paths: false, sanitize: nil, # :nodoc:
+                 rules: nil)
+      ExtractionPlan.new(@cdir.writable_entries, exclude: exclude, junk_paths: junk_paths, sanitize: sanitize,
+                                                 rules: rules)
                     .preview(destination_directory, symlinks: symlinks)
     end
 
@@ -120,6 +157,27 @@ module Ziperu
         end
       end
 
+      # The statuses that make an archive unsafe, and the Finding reason
+      # each goes by.
+      UNSAFE_STATUSES = { unsafe: :outside, through_link: :through_link, symlink_refused: :symlink_refused }
+                        .merge(Rules::MESSAGES.keys.to_h { |reason| [reason, reason] }).freeze
+
+      # The Rules that the keywords left over in `options` make, or nil;
+      # anything else among them is not a keyword at all.
+      def self.rules_from(options)
+        unknown = options.keys - Rules::OPTIONS
+        raise ArgumentError, "unknown keyword: #{unknown.map(&:inspect).join(', ')}" unless unknown.empty?
+
+        Rules.take!(options.dup)
+      end
+
+      # Whether `unsafe:` asks for the archive to be refused.
+      def self.strict?(unsafe)
+        return unsafe == :raise if %i[skip raise].include?(unsafe)
+
+        raise ArgumentError, "unsafe: takes :skip or :raise, not #{unsafe.inspect}"
+      end
+
       # Whether `name` matches one of `patterns` (what `exclude:` was given).
       def self.excluded?(patterns, name)
         Array(patterns).any? do |pattern|
@@ -132,7 +190,7 @@ module Ziperu
 
       # `entries` are the archive's writable entries (of several records
       # under one name only the last, the one rubyzip would know).
-      def initialize(entries, exclude: nil, junk_paths: false, sanitize: nil)
+      def initialize(entries, exclude: nil, junk_paths: false, sanitize: nil, rules: nil)
         unless [nil, false, :windows].include?(sanitize)
           raise ArgumentError, "sanitize: takes :windows, not #{sanitize.inspect}"
         end
@@ -141,6 +199,7 @@ module Ziperu
         @exclude = exclude
         @junk_paths = junk_paths
         @sanitize = sanitize
+        @rules = rules
       end
 
       # `[entry, target]` pairs. Directories first, so files have
@@ -158,21 +217,49 @@ module Ziperu
       def preview(destination_directory, symlinks: :skip)
         dest = ::File.absolute_path(destination_directory || '.')
         seen = {}
+        # The links the extraction will have made by the time it comes to
+        # each entry, by path: nothing goes through one of those either.
+        links = {}
         targets.map do |entry, name|
-          path = ::File.absolute_path(::File.join(dest, name))
+          path = ::File.absolute_path(IOExtras.join_below(dest, name))
           kind = kind_of(entry)
           item = Item.new(entry: entry, name: name, path: path, kind: kind,
                           declared_size: kind == :file ? entry.size.to_i : 0)
           item.status = status_of(item, dest, symlinks)
+          key = ::Ziperu::RUNNING_ON_WINDOWS && path.valid_encoding? ? path.downcase : path
+          if item.extract? && (link = link_above(links, dest, key))
+            item.status = :through_link
+            item.link = link
+          end
+          links[key] = path if item.extract? && kind == :symlink
           item.exists = ::File.symlink?(path) || ::File.exist?(path)
-          key = ::Ziperu::RUNNING_ON_WINDOWS ? path.downcase : path
           item.collides_with = seen[key]&.entry unless kind == :directory && seen[key]&.kind == :directory
           seen[key] ||= item
           item
         end
       end
 
+      # A Finding for each entry that `extract_all` would refuse.
+      def unsafe_findings(destination_directory, symlinks: :skip)
+        preview(destination_directory, symlinks: symlinks).filter_map do |item|
+          reason = UNSAFE_STATUSES[item.status] or next
+          ::Ziperu::Finding.new(item.entry.name, reason, item.link || item.reason || item.path)
+        end
+      end
+
       private
+
+      # The link among `links` that is a directory above `key`, if any.
+      def link_above(links, dest, key)
+        return nil if links.empty? || !key.valid_encoding?
+
+        floor = dest.length
+        at = key.length
+        while (at = key.rindex('/', at - 1)) && at > floor
+          link = links[key[0, at]] and return link
+        end
+        nil
+      end
 
       def kind_of(entry)
         if entry.directory? then :directory
@@ -184,10 +271,15 @@ module Ziperu
       # What `extract_all` would do with the item; fills in `link` or
       # `reason` where they apply.
       def status_of(item, dest, symlinks)
-        inside = item.path.start_with?(dest + ::File::SEPARATOR) || dest == ::File::SEPARATOR
-        return :unsafe unless inside
-
         entry = item.entry
+        # The caller's rules first, as the extraction applies them.
+        if @rules && (broken = @rules.violation(entry.name, item.kind == :directory))
+          item.reason = broken[1]
+          return broken[0]
+        end
+        inside = item.path.start_with?(dest + ::File::SEPARATOR) || dest == ::File::SEPARATOR
+        return :unsafe unless inside && !IOExtras.windows_stream_name?(item.name)
+
         return :through_link if (item.link = entry.link_on_the_way(dest, item.path, leaf: item.kind != :symlink))
         return :extract unless item.kind == :symlink
         return :symlink_skipped unless symlinks == :create
@@ -228,10 +320,23 @@ module Ziperu
 
     private
 
+    # `targets` without the entries `rules` turn away, each of which is
+    # warned about and put on `result`.
+    def turn_away(targets, rules, result)
+      targets.reject do |entry, _|
+        reason, detail = rules.violation(entry.name, entry.directory?)
+        next false unless reason
+
+        warn "WARNING: #{Rules.message(entry.name, reason)}"
+        result.skip(entry.name, reason, detail)
+        true
+      end
+    end
+
     # Entries the native core cannot take are returned for the Ruby loop:
     # symlinks (skipped there with a warning), encrypted entries, entries
     # not read from this archive, and names it cannot represent.
-    def extract_all_native(targets, destination_directory, report, threads, on_exists)
+    def extract_all_native(targets, destination_directory, report, threads, on_exists, result)
       native = native_archive
       dest = ::File.absolute_path(destination_directory || '.')
       code = Entry.on_exists_code(on_exists)
@@ -253,10 +358,13 @@ module Ziperu
           case kind
           when :unsafe
             warn "WARNING: skipped extracting '#{entry.name}' to '#{path}' as unsafe."
+            result.skip(entry.name, :outside, path)
           when :link
             warn "WARNING: skipped extracting '#{entry.name}' through the link '#{path}'."
+            result.skip(entry.name, :through_link, path)
           when :oversize
             warn "WARNING: #{EntrySizeError.new(entry).message}"
+            result.skip(entry.name, :oversize)
           end
         end
         batch.each { |spec| report.call(spec[0]) }

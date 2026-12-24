@@ -42,7 +42,30 @@ module Ziperu
       # for something other than a file there: with a colon it is a
       # stream of a file ("a.txt:x" writes into `a.txt`) or a drive.
       def windows_stream_name?(name)
-        ::Ziperu::RUNNING_ON_WINDOWS && name.to_s.include?(':')
+        return false unless ::Ziperu::RUNNING_ON_WINDOWS
+
+        name = name.to_s
+        name.include?(':') || windows_device_name?(name)
+      end
+
+      WINDOWS_DEVICE = /\A(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9]|LPT[1-9]) *\z/in
+      private_constant :WINDOWS_DEVICE
+
+      # Whether a part of `name` is one of the names Windows keeps for
+      # devices, in any directory and with any extension: opening
+      # "NUL.txt" or "sub/con" there opens the device, not a file.
+      def windows_device_name?(name)
+        name.b.split(%r{[/\\]}n).any? { |part| WINDOWS_DEVICE.match?(part[/\A[^.]*/n]) }
+      end
+
+      # `name` below the directory `dest`. An entry name that is not
+      # text (bytes in some other encoding) cannot be joined to a
+      # directory with anything but ASCII in its own name: the bytes are
+      # joined as they are, as the system will take them.
+      def join_below(dest, name)
+        ::File.join(dest, name)
+      rescue ::Encoding::CompatibilityError
+        ::File.join(dest.b, name.b).force_encoding(dest.encoding)
       end
 
       # A hidden name beside `path` for the file that will replace it, in

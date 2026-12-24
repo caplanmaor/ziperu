@@ -35,6 +35,15 @@ module Ziperu
     # No limits: the default.
     NONE = UPLOAD.transform_values { nil }.freeze
 
+    # `options` with UPLOAD's value for every limit that is neither among
+    # them nor set as a `Ziperu.*` global: what `Ziperu.extract` and
+    # `Ziperu.audit` go by, since what they are given is not to be
+    # trusted. A limit given as nil stays off.
+    def self.for_untrusted(options) # :nodoc:
+      defaults = UPLOAD.reject { |name, _| options.key?(name) || !::Ziperu.public_send(name).nil? }
+      defaults.merge(options)
+    end
+
     # Sets the `Ziperu.*` limit globals from `profile` (one of the above,
     # or a Hash with any of their keys; a key left out is left alone).
     def self.apply(profile)

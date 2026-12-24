@@ -137,8 +137,9 @@ class TarExtractTest < Minitest::Test
     assert File.identical?(File.join(@out, "tree/hard"), File.join(@out, "tree/hello.txt"))
   end
 
-  def test_returns_nil_and_takes_pathnames
-    assert_nil Ziperu::Tar.extract_all(Pathname(tar("ustar.tar")), Pathname(@out), exclude: "tree/link")
+  def test_returns_a_result_and_takes_pathnames
+    result = Ziperu::Tar.extract_all(Pathname(tar("ustar.tar")), Pathname(@out), exclude: "tree/link")
+    assert result.complete?
     assert_equal "nested\n", read("tree/dir/nested.txt")
   end
 
@@ -292,7 +293,7 @@ class TarExtractTest < Minitest::Test
 
   def test_an_archive_of_nothing_extracts_nothing
     assert_empty extract(StringIO.new("\0" * 10_240))
-    assert_nil Ziperu.extract(StringIO.new("\0" * 10_240), @out)
+    assert_equal 0, Ziperu.extract(StringIO.new("\0" * 10_240), @out).entries
     refute_path_exists @out
   end
 
@@ -526,7 +527,7 @@ class TarExtractTest < Minitest::Test
   # ---- Ziperu.extract ----
 
   def test_extract_tells_a_tar_from_a_zip
-    capture_io { assert_nil Ziperu.extract(tar("gnu.tar.gz"), @out) }
+    capture_io { assert_equal :tar, Ziperu.extract(tar("gnu.tar.gz"), @out).kind }
 
     assert_whole_tree
 
@@ -539,7 +540,7 @@ class TarExtractTest < Minitest::Test
     zip = File.join(@tmp, "a.zip")
     Ziperu::File.open(zip, create: true) { |z| z.get_output_stream("dir/a.txt") { |f| f.write("zipped") } }
 
-    assert_nil Ziperu.extract(zip, @out)
+    assert_equal :zip, Ziperu.extract(zip, @out).kind
     assert_equal "zipped", read("dir/a.txt")
   end
 

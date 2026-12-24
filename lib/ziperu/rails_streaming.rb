@@ -60,8 +60,12 @@ module Ziperu
       # (RFC 6266 and 5987), so every browser gets a usable name.
       def content_disposition(filename)
         name = filename.to_s
-        ascii = name.encode('US-ASCII', undef: :replace, invalid: :replace, replace: '_').delete('"\\')
-        encoded = name.b.gsub(/[^A-Za-z0-9!#{::Regexp.last_match(0)}+.^_`|~-]/) { |c| format('%%%02X', c.ord) }
+        # No control character reaches the header: a line break in a name
+        # taken from a user would start a header of their own.
+        ascii = name.encode('US-ASCII', undef: :replace, invalid: :replace, replace: '_')
+                    .delete('"\\').gsub(/[\x00-\x1f\x7f]/, '_')
+        # Everything but RFC 5987's attr-char is percent-encoded.
+        encoded = name.b.gsub(/[^A-Za-z0-9!\#\$&+.^_`|~-]/n) { |c| format('%%%02X', c.ord) }
         "attachment; filename=\"#{ascii}\"; filename*=UTF-8''#{encoded}"
       end
     end

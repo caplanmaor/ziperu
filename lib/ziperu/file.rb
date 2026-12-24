@@ -327,7 +327,10 @@ module Ziperu
     # Convenience method for adding the contents of a file to the archive
     def add(entry, src_path, &continue_on_exists_proc)
       check_writable!
-      check_entry_exists(entry, continue_on_exists_proc, 'add')
+      # An entry of that name goes only once the new one is known to be
+      # good: a source that is missing must not cost the archive the
+      # entry it has.
+      in_the_way = entry_in_the_way(entry, continue_on_exists_proc, 'add')
       new_entry = if entry.kind_of?(::Ziperu::Entry)
                     entry
                   else
@@ -343,6 +346,7 @@ module Ziperu
       else
         new_entry.gather_fileinfo_from_srcpath(src_path)
       end
+      remove(in_the_way) if in_the_way
       @cdir << new_entry
       @dirty = true
       new_entry
@@ -412,8 +416,9 @@ module Ziperu
     def replace(entry, src_path)
       check_writable!
       check_file(src_path)
-      remove(entry)
-      add(entry, src_path)
+      get_entry(entry)
+      # `add` takes the old entry out once the new one is ready.
+      add(entry, src_path) { true }
     end
 
     # Inflates every entry (without writing anything) so that the CRC of
@@ -600,12 +605,19 @@ module Ziperu
     end
 
     def check_entry_exists(entry_name, continue_on_exists_proc, proc_name)
+      in_the_way = entry_in_the_way(entry_name, continue_on_exists_proc, proc_name)
+      remove(in_the_way) if in_the_way
+    end
+
+    # The entry already under `entry_name`, which the caller is to remove
+    # to go on, or nil. Raises when there is one and it is to stay.
+    def entry_in_the_way(entry_name, continue_on_exists_proc, proc_name)
       return unless @cdir.include?(entry_name)
 
       continue_on_exists_proc ||= proc { @settings.continue_on_exists_proc }
       raise ::Ziperu::EntryExistsError.new proc_name, entry_name unless continue_on_exists_proc.call
 
-      remove get_entry(entry_name)
+      get_entry(entry_name)
     end
 
     def check_file(path)

@@ -102,7 +102,12 @@ pub fn extract_entries(
             // The entry object, to name in the exception, is fetched now
             // the GVL is back: one held across the release could have
             // been moved by compaction meanwhile.
-            let entry: Value = RArray::try_convert(specs.entry::<Value>(i as isize)?)?.entry(0)?;
+            // There may be none: nothing was begun, an exception having
+            // been waiting for the thread.
+            let entry: Value = match &failure {
+                Failure::Io(e) if crate::gvl::is_unstarted(e) => ruby.qnil().as_value(),
+                _ => RArray::try_convert(specs.entry::<Value>(i as isize)?)?.entry(0)?,
+            };
             return Err(raise(ruby, entry, failure));
         }
     };

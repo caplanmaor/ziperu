@@ -23,6 +23,30 @@ macro_rules! exception {
     };
 }
 
+/// Finds every class above now, at load. The first use of one is otherwise
+/// a call into Ruby that an exception from another thread can land in,
+/// and the class would be StandardError from then on.
+pub fn resolve(ruby: &Ruby) {
+    for class in [
+        &ERROR,
+        &DECOMPRESSION_ERROR,
+        &NATIVE_SIZE_LIMIT_ERROR,
+        &NATIVE_PASSWORD_ERROR,
+        &NATIVE_UNSUPPORTED_ERROR,
+        &DESTINATION_EXISTS_ERROR,
+        &ENTRY_SIZE_ERROR,
+        &LIMIT_ERROR,
+        &NATIVE_DUPLICATE_ENTRY_ERROR,
+        &ENOENT,
+        &EACCES,
+        &EEXIST,
+        &EISDIR,
+        &ENOTDIR,
+    ] {
+        ruby.get_inner(class);
+    }
+}
+
 exception!(pub ERROR, "Ziperu::Error");
 exception!(DECOMPRESSION_ERROR, "Ziperu::DecompressionError");
 exception!(NATIVE_SIZE_LIMIT_ERROR, "Ziperu::Native::SizeLimitError");

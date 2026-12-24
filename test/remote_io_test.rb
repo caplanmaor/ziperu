@@ -61,6 +61,15 @@ class RemoteIOTest < Minitest::Test
     assert_equal @zip.byteslice(100, 1000), io.read(1000)
   end
 
+  def test_the_body_of_a_redirect_is_not_read_into_memory
+    io = Ziperu::RemoteIO.new(@server.url("/flood"))
+    assert_equal @zip.bytesize, io.size
+    io.seek(100)
+    assert_equal @zip.byteslice(100, 1000), io.read(1000)
+    # The server offered a gigabyte; the connection was dropped instead.
+    assert_operator @server.flood_sent, :<, 64 << 20
+  end
+
   SECRET = { "Authorization" => "Bearer SECRET" }.freeze
 
   def headers_seen_by(server)

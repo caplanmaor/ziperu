@@ -185,7 +185,8 @@ module Ziperu
     # before it moves anything, of whatever kind of entry it holds.
     def self.check_name(name) # :nodoc:
       raise EntryNameError, name if name.start_with?('/')
-      raise EntryNameError if name.length > MAX_FIELD_LENGTH
+      # In bytes, which is what the header's 16-bit length counts.
+      raise EntryNameError if name.bytesize > MAX_FIELD_LENGTH
     end
 
     def name=(name)
@@ -411,7 +412,9 @@ module Ziperu
 
     def compression_method=(method)
       check_editable!
-      @dirty = true
+      # Recorded by name: a change with no name is taken for one the raw
+      # copy carries, and the entry was written back as it had been.
+      mark_dirty!(:compression_method=)
       @compression_method = (ftype == :directory ? STORED : method)
     end
 
@@ -527,12 +530,22 @@ module Ziperu
     # without a block `Ziperu.on_exists_proc` does.
     def extract(entry_path = @name, destination_directory: '.',
                 create_parent_directories: false, symlinks: :skip, on_exists: nil, &block)
+      extract_recording(nil, entry_path, destination_directory:     destination_directory,
+                                         create_parent_directories: create_parent_directories,
+                                         symlinks: symlinks, on_exists: on_exists, &block)
+    end
+
+    # `extract`, with what is left out put on `result` (an
+    # ExtractionResult) as well as warned about.
+    def extract_recording(result, entry_path, destination_directory:, create_parent_directories:, symlinks:, # :nodoc:
+                          on_exists:, &block)
       dest_dir = ::File.absolute_path(destination_directory || '.')
-      extract_path = ::File.absolute_path(::File.join(dest_dir, entry_path))
+      extract_path = ::File.absolute_path(IOExtras.join_below(dest_dir, entry_path))
 
       inside = extract_path.start_with?(dest_dir + ::File::SEPARATOR) || dest_dir == ::File::SEPARATOR
       unless inside && !IOExtras.windows_stream_name?(entry_path)
         warn "WARNING: skipped extracting '#{@name}' to '#{extract_path}' as unsafe."
+        result&.skip(@name, :outside, extract_path)
         return self
       end
 
@@ -540,6 +553,7 @@ module Ziperu
       # written through one.
       if (link = link_on_the_way(dest_dir, extract_path, leaf: !symlink?))
         warn "WARNING: skipped extracting '#{@name}' through the link '#{link}'."
+        result&.skip(@name, :through_link, link)
         return self
       end
 
@@ -550,7 +564,7 @@ module Ziperu
       ::FileUtils.mkdir_p(::File.dirname(extract_path)) if create_parent_directories && !directory?
 
       if symlink?
-        create_symlink(extract_path, dest_dir, symlinks, &block)
+        create_symlink(extract_path, dest_dir, symlinks, result, &block)
       else
         __send__(:"create_#{ftype}", extract_path, &block)
       end
@@ -1008,15 +1022,17 @@ module Ziperu
     # Created only with `symlinks: :create`, and only when the target
     # resolves inside the destination: a link pointing outside would let a
     # later entry write through it.
-    def create_symlink(dest_path, dest_dir, mode)
+    def create_symlink(dest_path, dest_dir, mode, result = nil)
       unless mode == :create
         warn "WARNING: skipped symlink '#{dest_path}'."
+        result&.skip(@name, :symlink)
         return
       end
 
       target = symlink_target
       if (why = symlink_refusal(target, dest_path, dest_dir))
         warn "WARNING: skipped symlink '#{@name}' to '#{target}' as #{why}."
+        result&.skip(@name, :symlink_refused, why)
         return
       end
 
@@ -1030,6 +1046,7 @@ module Ziperu
       ::File.symlink(target, dest_path)
     rescue NotImplementedError, Errno::EACCES, Errno::EPERM => e
       warn "WARNING: could not create symlink '#{dest_path}': #{e.message}"
+      result&.skip(@name, :link_failed, e.message)
     end
 
     def set_unix_attributes_on_path(dest_path) # :nodoc:

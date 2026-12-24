@@ -237,6 +237,12 @@ enum Fail {
     Input(u64, u64),
 }
 
+impl<T> crate::gvl::Interrupt for Result<T, Fail> {
+    fn interrupted() -> Self {
+        Err(Fail::Io(crate::gvl::unstarted()))
+    }
+}
+
 impl From<io::Error> for Fail {
     fn from(e: io::Error) -> Self {
         Fail::Io(e)
@@ -830,7 +836,11 @@ impl TarReader {
         let outcome = maybe_without_gvl(self.io.is_some(), || work(&mut state));
         drop(state);
         outcome.map_err(|fail| {
-            self.failed.set(true);
+            // A call that never ran has left the reader where it was.
+            let unstarted = matches!(&fail, Fail::Io(e) if crate::gvl::is_unstarted(e));
+            if !unstarted {
+                self.failed.set(true);
+            }
             raise(ruby, self.compression, fail)
         })
     }

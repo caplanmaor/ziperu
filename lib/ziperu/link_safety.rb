@@ -24,8 +24,14 @@ module Ziperu
     # The first link already on disk below `dest_dir` on the way to `path`,
     # and at `path` itself when `leaf`, or nil. A junction counts (Ruby's
     # lstat reports one as a link). The walk stops at the first component
-    # that is missing or not a directory: the callers deal with those.
+    # that is missing or not a directory, or whose name the system will
+    # not take at all: the callers deal with those.
     def link_on_the_way(dest_dir, path, leaf: true)
+      # A name that is not text is walked as the bytes it is.
+      unless path.valid_encoding?
+        path = path.b
+        dest_dir = dest_dir.b
+      end
       parts = path.delete_prefix(dest_dir).split('/').reject(&:empty?)
       parts.pop unless leaf
       walked = dest_dir
@@ -34,7 +40,7 @@ module Ziperu
         stat = ::File.lstat(walked)
         return walked if stat.symlink?
         return nil unless stat.directory?
-      rescue Errno::ENOENT, Errno::ENOTDIR
+      rescue Errno::ENOENT, Errno::ENOTDIR, Errno::EINVAL, Errno::ENAMETOOLONG, ::ArgumentError
         return nil
       end
       nil

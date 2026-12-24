@@ -329,9 +329,18 @@ module Ziperu
       kind, value = @validator
       get['if-match'] = value if kind == :etag && !value.start_with?('W/')
       response = body = nil
-      http.request(get) do |res|
-        response = res
-        body = read_limited(res, wanted, full) unless res.kind_of?(Net::HTTPRedirection)
+      begin
+        http.request(get) do |res|
+          response = res
+          if res.kind_of?(Net::HTTPRedirection)
+            skip_body(res)
+          else
+            body = read_limited(res, wanted, full)
+          end
+        end
+      rescue BodySkipped
+        # The rest of it is not read: the connection goes instead.
+        disconnect
       end
       return [response, body] unless response.kind_of?(Net::HTTPRedirection)
       raise Error, "too many redirects from #{@uri}" if redirects.zero?
@@ -347,6 +356,22 @@ module Ziperu
     end
 
     # The body of `response`, raising once it is longer than it can be.
+    # Reads past the body of a redirect, which says nothing of use,
+    # without keeping it. Net::HTTP would otherwise read all of it into
+    # memory, however much a server chose to send; past a small amount
+    # the reading stops (BodySkipped).
+    def skip_body(response)
+      seen = 0
+      response.read_body do |chunk|
+        seen += chunk.bytesize
+        raise BodySkipped if seen > ERROR_BODY_LIMIT
+      end
+    end
+
+    class BodySkipped < StandardError # :nodoc:
+    end
+    private_constant :BodySkipped
+
     def read_limited(response, wanted, full)
       limit =
         case response

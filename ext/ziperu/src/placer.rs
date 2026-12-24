@@ -55,6 +55,18 @@ pub(crate) enum Failure {
     IoAt(String, io::Error),
 }
 
+impl<T> crate::gvl::Interrupt for Result<T, Failure> {
+    fn interrupted() -> Self {
+        Err(Failure::Io(crate::gvl::unstarted()))
+    }
+}
+
+impl<T> crate::gvl::Interrupt for Result<T, (usize, Failure)> {
+    fn interrupted() -> Self {
+        Err((0, Failure::Io(crate::gvl::unstarted())))
+    }
+}
+
 /// Attaches `path` to an IO error from a filesystem call on it.
 fn at(path: &Path) -> impl Fn(io::Error) -> Failure + '_ {
     move |e| Failure::IoAt(path_string(path), e)
@@ -508,7 +520,7 @@ fn path_string(path: &Path) -> String {
 /// stream of a file ("a.txt:x" writes into `a.txt`, there before or not,
 /// without replacing it) or a drive.
 fn safe_path(dest: &str, name: &str) -> Option<String> {
-    if cfg!(windows) && has_colon(name) {
+    if cfg!(windows) && (has_colon(name) || has_device(name)) {
         return None;
     }
     let resolved = resolve(dest, name);
@@ -575,6 +587,25 @@ fn resolve(dest: &str, name: &str) -> String {
 
 fn has_colon(name: &str) -> bool {
     name.contains(':')
+}
+
+/// Whether a part of `name` is one of the names Windows keeps for
+/// devices, in any directory and with any extension: opening "NUL.txt"
+/// or "sub/con" there opens the device, not a file.
+fn has_device(name: &str) -> bool {
+    name.split(['/', '\\']).any(|part| {
+        let stem = part.split('.').next().unwrap_or("");
+        let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+        match stem.as_str() {
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+            _ => {
+                let b = stem.as_bytes();
+                b.len() == 4
+                    && (&b[..3] == b"COM" || &b[..3] == b"LPT")
+                    && (b'1'..=b'9').contains(&b[3])
+            }
+        }
+    })
 }
 
 fn is_drive(c: &str) -> bool {
@@ -668,6 +699,24 @@ mod tests {
             Some("C:/dest/tmp/moo")
         );
         assert_eq!(safe_path("C:/", "x").as_deref(), Some("C:/x"));
+        // Nor are the names Windows keeps for devices files there.
+        for name in [
+            "NUL",
+            "nul.txt",
+            "sub/Con",
+            "a\\COM1.log",
+            "LPT9",
+            "aux .x",
+            "d/CONOUT$",
+        ] {
+            assert!(has_device(name), "{name}");
+            assert_eq!(safe_path("/p/dest", name).is_none(), cfg!(windows));
+        }
+        for name in [
+            "null", "con1", "COM0", "COM10", "xNUL", "nul_", "a.nul", "LPT",
+        ] {
+            assert!(!has_device(name), "{name}");
+        }
         // Only Windows reads a colon as a stream or a drive.
         for name in ["a.txt:evil", "a.txt::$DATA", "C:x", "d/e:f/g"] {
             assert!(has_colon(name));

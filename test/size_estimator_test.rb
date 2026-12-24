@@ -75,6 +75,7 @@ class SizeEstimatorTest < Minitest::Test
     chunk = "\0" * (1 << 20)
     estimate = Ziperu::OutputStream.estimated_size do |e|
       e.add_stored("big.bin", size)
+      e.add_directory("after/")
       e.add_stored("after.txt", 3)
     end
     actual = stream do |zos|
@@ -84,9 +85,23 @@ class SizeEstimatorTest < Minitest::Test
         zos.write(left >= chunk.bytesize ? chunk : chunk.byteslice(0, left))
         left -= chunk.bytesize
       end
+      # A directory past 4 GiB has a zip64 offset in its record too.
+      zos.put_next_entry("after/")
       stored(zos, "after.txt", "abc")
     end
     assert_equal actual, estimate
+  end
+
+  def test_a_download_name_cannot_start_a_header_of_its_own
+    header = Ziperu::RailsStreaming.send(:content_disposition, "a\r\nSet-Cookie: x=1\n\"q\".zip")
+    refute_match(/[\r\n]/, header)
+    assert_equal %(attachment; filename="a__Set-Cookie: x=1_q.zip"; ) +
+                 "filename*=UTF-8''a%0D%0ASet-Cookie%3A%20x%3D1%0A%22q%22.zip", header
+    # RFC 5987's attr-char goes as it is; everything else is encoded.
+    plain = 'a!#$&+-.^_`|~b'
+    assert_equal %(attachment; filename="#{plain}"; filename*=UTF-8''#{plain}),
+                 Ziperu::RailsStreaming.send(:content_disposition, plain)
+    assert_includes Ziperu::RailsStreaming.send(:content_disposition, "é (1).zip"), "filename*=UTF-8''%C3%A9%20%281%29.zip"
   end
 
   def test_bytes_written_counts_a_stream

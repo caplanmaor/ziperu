@@ -9,7 +9,7 @@ require "socket"
 # swapped to stand for a file that changed; `range_shift` moves the
 # Content-Range it claims away from the bytes it sends.
 class RangeServer
-  attr_reader :port, :bytes_sent, :hits, :seen_headers
+  attr_reader :port, :bytes_sent, :hits, :seen_headers, :flood_sent
   attr_accessor :redirect_to, :etag, :body, :range_shift
 
   def initialize(body, ranges: true)
@@ -45,6 +45,18 @@ class RangeServer
       @hits += 1
       @seen_headers << headers
       path = request_line.split[1]
+      # A redirect with a body that never ends, as far as the client can
+      # tell: how much of it gets sent says how much was read.
+      if path == "/flood"
+        client.write("HTTP/1.1 302 Found\r\ncontent-length: #{1 << 30}\r\nlocation: /a.zip\r\n\r\n")
+        block = "\0" * (1 << 16)
+        @flood_sent = 0
+        (1 << 14).times do
+          client.write(block)
+          @flood_sent += block.bytesize
+        end
+        next
+      end
       if ["/moved", "/away"].include?(path)
         respond(client, "302 Found", { "location" => path == "/away" ? @redirect_to : "/a.zip" }, "")
         next

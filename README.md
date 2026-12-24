@@ -12,20 +12,86 @@
   <a href="LICENSE.txt"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
 </p>
 
-**A drop-in replacement for [rubyzip](https://github.com/rubyzip/rubyzip) with a Rust core.**
+**Unpack archives you did not make. Zip and tar for Ruby, safe by default, with [rubyzip](https://github.com/rubyzip/rubyzip)'s API and a Rust core.**
 
-Same `Ziperu::File` / `Entry` / `InputStream` / `OutputStream` API, backed by
-the [`zip`](https://github.com/zip-rs/zip2) crate through
-[Magnus](https://github.com/matsadler/magnus). `require "zip"` aliases
-`Zip = Ziperu`, so existing code runs unchanged.
+An archive someone uploads is untrusted input: its names can point
+outside the folder you extract to, its links can lead a later write
+anywhere, and a few kilobytes can inflate to fill the disk. ziperu
+treats it that way without being asked:
 
-It also reads, extracts and writes tar archives (`.tar`, `.tar.gz`,
-`.tar.zst`, `.tar.xz`, `.tar.bz2`), extracting under the same safety
-rules, so one gem unpacks whatever was uploaded:
-`Ziperu.extract(upload, "out")`.
+```ruby
+require "ziperu"
 
-Measured with ziperu 0.2.3 against rubyzip 3.7.0 on GitHub's Linux
-runners (Ruby 3.4, median of 5 runs):
+# A zip or a tar, compressed or not: told apart by its first bytes.
+result = Ziperu.extract(upload, "out")
+result.complete?   # false if anything was left out
+result.skipped     # what, and why: each has a name, a reason and a detail
+```
+
+Or turn an unsafe archive away whole, before anything is written, or
+look first and extract nothing:
+
+```ruby
+Ziperu.extract(upload, "out", unsafe: :raise)   # Ziperu::UnsafeArchiveError
+
+audit = Ziperu.audit(upload)
+audit.safe?        # false: names that escape, links that leave, a bomb
+```
+
+Say what you expect, and anything else counts as unsafe; or read the
+files without writing any of them:
+
+```ruby
+Ziperu.extract(upload, "out", allow: %w[.csv .png], max_depth: 3,
+                              nested_archives: false, timeout: 30)
+
+Ziperu.each_entry(upload, allow: %w[.csv]) do |entry|
+  entry.name   # checked like an extraction's: no links, no devices
+  entry.read   # or entry.each_chunk { |bytes| ... }
+end
+```
+
+The same checks from a shell, with an exit status a script can use
+(0 safe, 1 unsafe, 2 error):
+
+```console
+$ ziperu audit upload.zip
+UNSAFE  '../../etc/cron.d/job' outside
+zip: 3 entries, 1204 bytes: 1 unsafe
+$ ziperu extract upload.tar.gz out --strict --allow .csv,.png
+$ ziperu list upload.zip --json
+```
+
+Whatever is in `upload`, `Ziperu.extract`
+
+- writes nothing outside `out`: a name that climbs out with `..` is
+  skipped with a warning, as is one that on Windows names a drive, a
+  stream or a device; an absolute name is extracted inside `out`;
+- writes through no link: one already on disk is not followed, and one
+  in the archive is not created unless you ask (`symlinks: :create`),
+  and then only if it points inside `out`;
+- raises `Ziperu::LimitError` on a zip bomb: too many entries, too many
+  bytes, or a compression ratio no real file has
+  (`Ziperu::Limits::UPLOAD`, unless you set limits of your own). A zip
+  is refused before an entry is read, a tar as soon as it breaks a limit;
+- inflates no entry past the size it declares, and raises on a CRC
+  mismatch;
+- from a tar archive, creates no device or fifo, restores no owner or
+  setuid bit, and makes a hard link only to a file it has just written;
+- replaces a file only once the new one is complete, so a failure leaves
+  what was there.
+
+[SECURITY.md](SECURITY.md) has every rule, and what ziperu does not
+guard against.
+
+## A drop-in replacement for rubyzip
+
+The same `File` / `Entry` / `InputStream` / `OutputStream` API under
+`Ziperu`, backed by the [`zip`](https://github.com/zip-rs/zip2) crate
+through [Magnus](https://github.com/matsadler/magnus).
+`require "zip"` aliases `Zip = Ziperu`, so existing code runs unchanged,
+and faster. Measured with ziperu 0.2.3 against rubyzip 3.7.0 on GitHub's
+Linux runners (Ruby 3.4, median of 5 runs):
 
 | scenario | rubyzip | ziperu | speedup |
 |---|---:|---:|---:|
@@ -41,13 +107,15 @@ Results for macOS and Windows, and the rest of the scenarios, are in
 [docs/benchmarks.md](docs/benchmarks.md). It also lists which calls
 release the GVL, so other threads (other Puma requests, say) keep running.
 
+## What else is in it
+
 - **Precompiled** for Linux (glibc and musl), macOS and Windows, on Ruby 3.3 to 4.0, with binaries for 3.1 and 3.2 as well. No toolchain, no runtime dependencies.
-- **Fast**: entries inflate and deflate in Rust with the GVL released, the central directory is parsed once, unchanged entries are copied byte for byte on commit, and a commit that only adds entries appends them in place.
-- **Reads everything**: Stored, Deflate, Deflate64, bzip2, zstd, LZMA, XZ, PPMd and the PKZIP 1.x methods; AES and ZipCrypto. Writes Deflate, Stored, bzip2, zstd, XZ, PPMd, AES and ZipCrypto.
+- **A command**: `ziperu audit`, `ziperu extract` and `ziperu list`, for a shell, a CI step or a look at a file someone sent. `ziperu --help` lists the options.
 - **Tar as well**: `Ziperu::Tar` reads and extracts v7, ustar, GNU and PAX archives, plain or compressed with gzip, zstd, xz or bzip2, from a path or any IO including a pipe, and writes them too. See [docs/tar.md](docs/tar.md).
-- **Safe by default**: no entry inflates past its declared size, extraction skips names that resolve outside the destination and never writes through a link already on disk, symlinks are opt-in, and limits on entry count, entry size, total size and compression ratio can be set up front. [SECURITY.md](SECURITY.md) has the details.
+- **Reads everything**: Stored, Deflate, Deflate64, bzip2, zstd, LZMA, XZ, PPMd and the PKZIP 1.x methods; AES and ZipCrypto. Writes Deflate, Stored, bzip2, zstd, XZ, PPMd, AES and ZipCrypto.
+- **Fast**: entries inflate and deflate in Rust with the GVL released, the central directory is parsed once, unchanged entries are copied byte for byte on commit, and a commit that only adds entries appends them in place.
 - **Friendlier than rubyzip where it costs nothing**: a password on the archive (`File.open(path, password: ...)`), `add` from an IO, Pathname arguments, `File#verify`, progress callbacks, and errors that fail at the call site.
-- **Checked against the field**: rubyzip's own test suite, differential fuzzing against Python's `zipfile` and rubyzip, interoperability runs with Info-ZIP, 7-Zip, Python, GNU tar and bsdtar, and the test suites of gems built on rubyzip (roo, caxlsx, rubyXL, docx, write_xlsx, sablon, gepub) run with ziperu in its place.
+- **Checked against the field**: rubyzip's own test suite, differential fuzzing against Python's `zipfile` and `tarfile` and rubyzip, interoperability runs with Info-ZIP, 7-Zip, Python, GNU tar and bsdtar, and the test suites of gems built on rubyzip (roo, caxlsx, rubyXL, docx, write_xlsx, sablon, gepub) run with ziperu in its place.
 
 ## Installation
 
@@ -278,7 +346,9 @@ Unpack whatever was uploaded, a zip or a tar archive, compressed or not.
 front to back, so it can come from a pipe or a response body:
 
 ```ruby
-Ziperu.extract(upload, "out", **Ziperu::Limits::UPLOAD)
+Ziperu.audit(upload).safe?                      # ask without extracting
+result = Ziperu.extract(upload, "out")          # Limits::UPLOAD apply
+result.skipped.each { |finding| warn finding }  # what was left out, and why
 
 Ziperu::Tar.extract_all("release.tar.gz", "src", strip_components: 1)
 

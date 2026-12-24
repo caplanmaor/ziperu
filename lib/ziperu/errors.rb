@@ -154,6 +154,15 @@ module Ziperu
     end
   end
 
+  # Raised by `Ziperu.extract`, `Ziperu.audit` and `Ziperu.each_entry`
+  # when the archive takes longer than their `timeout:` allows.
+  # Not in rubyzip.
+  class TimeoutError < Error
+    def initialize(seconds = nil)
+      super(seconds.kind_of?(::Numeric) ? "the archive took longer than the #{seconds} seconds allowed" : seconds)
+    end
+  end
+
   PASSWORD_REQUIRED_MESSAGE = 'A password is required to decode this zip file.'
 
   # An entry object outlived a commit that moved its record; what it holds

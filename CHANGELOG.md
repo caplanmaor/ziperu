@@ -1,5 +1,132 @@
 # Changelog
 
+## Unreleased
+
+Changed:
+
+- `Ziperu.extract` applies the limits of `Ziperu::Limits::UPLOAD` when
+  none are given: 10,000 entries, 2 GiB in all, 1 GiB an entry, a
+  compression ratio of 1,000. An archive over them raises
+  `Ziperu::LimitError`, where before it was extracted. What it is given
+  is taken to be untrusted, and the limits were off unless asked for. A
+  limit passed as a keyword or set as a `Ziperu.*` global takes its
+  place, and `**Ziperu::Limits::NONE` turns them off. `Ziperu::File`,
+  `Ziperu::Tar.extract_all` and the rest are as they were.
+- `Ziperu.extract` and `Ziperu::Tar.extract_all` return a
+  `Ziperu::ExtractionResult` where they returned nil.
+- `Ziperu.extract` opens a zip at a path read-only.
+
+Added:
+
+- An extraction says what it left out. The result has `skipped`, a
+  `Ziperu::Finding` (`name`, `reason`, `detail`) for each entry not
+  extracted, with `complete?`, `safe?` and `unsafe` to ask about them.
+  The reasons are `:outside`, `:through_link`, `:symlink_refused`,
+  `:hardlink_refused` and `:device`, which are unsafe, and `:symlink`,
+  `:link_failed`, `:target_left_out`, `:invalid_name` and `:oversize`,
+  which are not.
+  `Ziperu::File#last_extraction` holds it after an `extract_all`. The
+  warnings are printed as before.
+- `unsafe: :raise` on `Ziperu.extract`, `File#extract_all` and
+  `Tar.extract_all` refuses an archive with an unsafe entry in it,
+  raising `Ziperu::UnsafeArchiveError` (`findings` lists them). A zip,
+  and a tar archive at a path or in an IO that seeks, is refused before
+  anything is written; a tar archive from a pipe at the entry.
+- `Ziperu.audit(path_or_io)` looks through a zip or a tar archive
+  without extracting it and returns a `Ziperu::Audit`: `safe?`,
+  `findings`, `entries`, `total_size`. On top of what an extraction
+  would refuse it reports an archive over the limits (`:limit`), entries
+  that land on one path (`:collision`) and entries that need a password
+  (`:encrypted`). It answers for the archive wherever it might be
+  extracted, so a symlink that points outside is a finding whether or
+  not links would be made.
+
+- `Ziperu.each_entry(path_or_io) { |entry| ... }` reads the files of a
+  zip or a tar archive without extracting them, as untrusting as
+  `Ziperu.extract`: it yields only regular files (`name`, `size`,
+  `mtime`, `read`, `each_chunk`), passes over links, devices, names that
+  would leave a directory and entries that need a password not given,
+  applies `Ziperu::Limits::UPLOAD` unless told otherwise, and returns a
+  `Ziperu::ExtractionResult` listing what it passed over. `unsafe:
+  :raise` and `password:` are taken.
+- Rules for what is wanted from an archive, on `Ziperu.extract`,
+  `Ziperu.audit`, `Ziperu.each_entry`, `File#extract_all`,
+  `File#extraction_plan` and `Tar.extract_all`: `allow:` (extensions,
+  globs or Regexps), `max_depth:`, `max_name_length:` and
+  `nested_archives: false`. An entry they turn away is left out with the
+  reason `:not_allowed`, `:too_deep`, `:name_too_long` or
+  `:nested_archive`, and counts as unsafe, so `unsafe: :raise` refuses
+  the archive and `safe?` is false.
+- `timeout:` on `Ziperu.extract`, `Ziperu.audit` and `Ziperu.each_entry`
+  raises `Ziperu::TimeoutError` when the archive takes longer than that
+  many seconds. What an extraction wrote by then stays.
+- A `ziperu` command: `ziperu audit ARCHIVE`, `ziperu extract ARCHIVE
+  [DIR]` and `ziperu list ARCHIVE`, with `--allow`, `--max-depth`,
+  `--max-name-length`, `--no-nested`, `--limits`, `--timeout`, `--json`,
+  and for `extract` `--strict`, `--symlinks`, `--overwrite`,
+  `--skip-existing` and `--exclude`. `-` reads standard input. It exits
+  0 when the archive is safe, 1 when something in it is not, and 2 on an
+  error.
+- A zip read from a pipe (`InputStream` with `streaming: true`) decodes
+  bzip2, Zstandard and XZ entries as they are read, in the memory one
+  buffer takes, where it read each whole into memory first.
+- `Ziperu.extract`, `Ziperu.audit` and `Ziperu.each_entry` read a zip
+  from an IO that seeks but has no `size` (standard input redirected
+  from a file) by taking it into memory, as they do a pipe.
+
+Fixed:
+
+- Reading every entry of a zip that has several entries under one name
+  read the archive's listing again for each of them: 6,000 such entries
+  took a minute and a half, and now take half a second.
+- An exception raised from another thread (a `Timeout`, `Thread#raise`)
+  while a large archive was committed, read or extracted could crash
+  the process with a segmentation fault, or never be raised at all. The
+  native code kept the exception where the garbage collector could not
+  see it and raised it later. It is now held safely, and work that has
+  not begun is not begun once one is waiting.
+- `File#add` with a block that allows replacing, and `File#replace`,
+  removed the existing entry before looking at the new source: a source
+  that was missing raised and left the archive without the entry, which
+  the next commit made permanent. The entry now goes only once the new
+  one is ready.
+- With `threads:` above 1, an entry added from disk and then rewritten
+  through `get_output_stream` was committed with the file's contents,
+  not what was written to the stream.
+- A zip read from a pipe (`InputStream` with `streaming: true`) decoded
+  an entry in any method but Stored and Deflated, or an encrypted one,
+  whole and in memory before `max_entry_size` or
+  `max_compression_ratio` was looked at: 2 KB of bzip2 could take
+  gigabytes. The entries still decoded whole (LZMA, Deflate64, PPMd and
+  encrypted ones) are now held to both limits on their header, before
+  they are read; the rest are held to them as their data comes.
+- A streamed entry that came to more than its data descriptor says is
+  refused, as one longer than its header says already was.
+- After a `put_next_entry` that raised (a bad name, a name already in
+  the stream), `<<` wrote into the entry before it. That entry is now
+  closed, and a write raises `IOError` until the next entry is begun.
+- `compression_method=` on an entry read from an archive was ignored
+  when the archive was written back.
+- A name is measured in bytes: one of more than 65,535 bytes but fewer
+  characters was accepted and failed later, when the archive was written.
+- Replacing or removing entries one by one searched the whole list each
+  time: rewriting every entry of an archive of 40,000 took close to a
+  minute, and now takes a fraction of a second.
+- `RemoteIO` read the body of a redirect into memory, however long a
+  server made it. No more than 64 KB of it is read now.
+- The Rails streaming helper let a line break in the download's name
+  into the `Content-Disposition` header, and percent-encoded the name
+  with a broken pattern.
+- On Windows, an entry named for a device (`NUL`, `con.txt`,
+  `sub/COM1`) is left out as unsafe: opening such a name opens the
+  device, not a file. `sanitize: :windows` still renames it.
+- An entry whose name is not valid text, extracted under a destination
+  whose own name is not ASCII, raised `Encoding::CompatibilityError`.
+- `OutputStream.estimated_size` was 12 bytes short for a directory
+  added past 4 GiB.
+- `File#extraction_plan` called an entry with a colon in its name
+  extractable on Windows, where `extract_all` leaves it out as unsafe.
+
 ## 0.4.2 (2026-12-23)
 
 Fixed:

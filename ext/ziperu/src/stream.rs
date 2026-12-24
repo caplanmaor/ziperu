@@ -19,8 +19,8 @@ use std::io::{self, BufRead, BufReader, Cursor, Read};
 
 use flate2::{Decompress, FlushDecompress, Status};
 use magnus::{
-    gc::Marker, prelude::*, typed_data::DataTypeFunctions, value::Opaque, Error, RHash, RString,
-    Ruby, TypedData, Value,
+    gc::Marker, prelude::*, typed_data::DataTypeFunctions, value::Opaque, Error, IntoValue, RHash,
+    RString, Ruby, TypedData, Value,
 };
 use zip::read::{read_zipfile_from_stream_with_options, ZipReadOptions};
 
@@ -40,10 +40,18 @@ const SPANNING_SIGNATURE: u32 = 0x3030_4b50;
 const ZIP64_EXTRA_ID: u16 = 0x0001;
 const STORED: u16 = 0;
 const DEFLATED: u16 = 8;
+const BZIP2: u16 = 12;
+const ZSTD: u16 = 93;
+const XZ: u16 = 95;
+/// The most memory an XZ entry's dictionary may ask for.
+const XZ_MEM_LIMIT_KB: u32 = 256 * 1024;
 const CHUNK: usize = 64 * 1024;
 /// Entries read through the crate have their compressed bytes in memory;
 /// never reserve more than this on the strength of a header field.
 const CAPACITY_HINT_MAX: u64 = 1 << 20;
+/// The most an encrypted entry's data grows by: a salt, a check value and
+/// an authentication code.
+const ENCRYPTION_OVERHEAD_MAX: u64 = 64;
 
 /// A Ruby IO read through `read(n)`, forward only.
 pub(crate) struct RubyRead {
@@ -75,8 +83,65 @@ enum Body {
         remaining: u64,
     },
     Inflate(Box<Decompress>),
+    /// Bzip2, Zstandard or XZ, decoded as it is read: the decoder holds
+    /// the input until the entry's `csize` compressed bytes are through.
+    Decode {
+        decoder: Box<Decoder>,
+        csize: u64,
+    },
     /// Decoded through the crate from its compressed bytes in memory.
     Buffered(Cursor<Vec<u8>>),
+}
+
+type Input = BufReader<RubyRead>;
+
+/// A decoder over one entry's compressed bytes, which gives the input
+/// back when it is done with them.
+enum Decoder {
+    Bzip2(bzip2::bufread::BzDecoder<io::Take<Input>>),
+    Zstd(zstd::stream::read::Decoder<'static, io::Take<Input>>),
+    Xz(Box<lzma_rust2::XzReader<io::Take<Input>>>),
+}
+
+impl Decoder {
+    /// A decoder for `method` over the next `csize` bytes of `input`, or
+    /// the input back for a method that is not decoded this way.
+    fn new(method: u16, input: Input, csize: u64) -> Result<io::Result<Self>, Input> {
+        let bytes = input.take(csize);
+        Ok(match method {
+            BZIP2 => Ok(Decoder::Bzip2(bzip2::bufread::BzDecoder::new(bytes))),
+            ZSTD => zstd::stream::read::Decoder::with_buffer(bytes).map(Decoder::Zstd),
+            XZ => Ok(Decoder::Xz(Box::new(lzma_rust2::XzReader::new_mem_limit(
+                bytes,
+                false,
+                XZ_MEM_LIMIT_KB,
+            )))),
+            _ => return Err(bytes.into_inner()),
+        })
+    }
+
+    fn can_decode(method: u16) -> bool {
+        matches!(method, BZIP2 | ZSTD | XZ)
+    }
+
+    /// What is left of the entry's compressed bytes, and the input.
+    fn into_bytes(self) -> io::Take<Input> {
+        match self {
+            Decoder::Bzip2(d) => d.into_inner(),
+            Decoder::Zstd(d) => d.finish(),
+            Decoder::Xz(d) => d.into_inner(),
+        }
+    }
+}
+
+impl Read for Decoder {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Decoder::Bzip2(d) => d.read(buf),
+            Decoder::Zstd(d) => d.read(buf),
+            Decoder::Xz(d) => d.read(buf),
+        }
+    }
 }
 
 struct Current {
@@ -104,6 +169,11 @@ struct State {
     offset: u64,
     password: Option<Vec<u8>>,
     enforce_size: bool,
+    /// The caller's limits, for the entries decoded whole in here before
+    /// the caller sees a byte of them: the most one may hold, and the
+    /// most it may expand by.
+    max_entry_size: Option<u64>,
+    max_ratio: Option<f64>,
 }
 
 #[derive(TypedData)]
@@ -120,7 +190,13 @@ impl DataTypeFunctions for StreamReader {
 }
 
 impl StreamReader {
-    pub fn new(io: Value, password: Option<RString>, enforce_size: bool) -> Result<Self, Error> {
+    pub fn new(
+        io: Value,
+        password: Option<RString>,
+        enforce_size: bool,
+        max_entry_size: Option<u64>,
+        max_ratio: Option<f64>,
+    ) -> Result<Self, Error> {
         let opaque = Opaque::from(io);
         Ok(Self {
             inner: RefCell::new(Some(State {
@@ -130,6 +206,8 @@ impl StreamReader {
                 offset: 0,
                 password: password.map(bytes_of),
                 enforce_size,
+                max_entry_size,
+                max_ratio,
             })),
             io: opaque,
         })
@@ -306,9 +384,79 @@ impl State {
             Body::Stored { remaining: csize }
         } else if method == DEFLATED && !encrypted {
             Body::Inflate(Box::new(Decompress::new(false)))
+        } else if Decoder::can_decode(method) && !encrypted {
+            // The decoder takes the input for as long as the entry lasts
+            // (`give_input_back`); a reader of the same IO with nothing
+            // buffered stands in for it meanwhile.
+            let io = self.input.get_ref().io;
+            let stand_in = BufReader::with_capacity(1, RubyRead { io });
+            let input = std::mem::replace(&mut self.input, stand_in);
+            match Decoder::new(method, input, csize) {
+                Ok(Ok(decoder)) => Body::Decode {
+                    decoder: Box::new(decoder),
+                    csize,
+                },
+                Ok(Err(e)) => return Err(read_error(ruby, e)),
+                Err(input) => {
+                    self.input = input;
+                    return Err(unsupported("this compression method"));
+                }
+            }
         } else {
             // Any other method, or encryption: the crate decodes it from
             // the compressed bytes, given a local header to start from.
+            // All of it is held in memory, so the limits are applied here,
+            // to what the header says before anything is read and to what
+            // comes out as it does: a few hundred bytes of bzip2 would
+            // otherwise decode to gigabytes before the caller could object.
+            let limit_error = |what: &str, actual: Value, limit: Value| -> Error {
+                match ruby
+                    .get_inner(&crate::errors::LIMIT_ERROR)
+                    .new_instance((what, actual, limit))
+                {
+                    Ok(exception) => Error::from(exception),
+                    Err(e) => e,
+                }
+            };
+            let mut bound = u64::MAX;
+            if let Some(limit) = self.max_entry_size {
+                if size > limit {
+                    return Err(limit_error(
+                        "an entry with a size",
+                        size.into_value_with(ruby),
+                        limit.into_value_with(ruby),
+                    ));
+                }
+                // Encryption adds a salt and a check to the data, no more.
+                if csize > limit.saturating_add(ENCRYPTION_OVERHEAD_MAX) {
+                    return Err(limit_error(
+                        "an entry with a compressed size",
+                        csize.into_value_with(ruby),
+                        limit.into_value_with(ruby),
+                    ));
+                }
+                bound = limit;
+            }
+            if let Some(limit) = self.max_ratio {
+                let ratio = if csize == 0 {
+                    if size == 0 {
+                        0.0
+                    } else {
+                        f64::INFINITY
+                    }
+                } else {
+                    size as f64 / csize as f64
+                };
+                if ratio > limit {
+                    return Err(limit_error(
+                        "an entry with a compression ratio",
+                        ((ratio * 10.0).round() / 10.0).into_value_with(ruby),
+                        limit.into_value_with(ruby),
+                    ));
+                }
+                bound = bound.min((csize as f64 * limit).min(u64::MAX as f64) as u64);
+            }
+            let declared = self.enforce_size.then_some(size);
             let mut raw = Vec::with_capacity(30 + name.len() + extra.len());
             raw.extend_from_slice(&LOCAL_SIGNATURE.to_le_bytes());
             raw.extend_from_slice(&fixed);
@@ -327,9 +475,24 @@ impl State {
                 .map_err(|e| crate::errors::zip_read_error(ruby, e))?
                 .ok_or_else(|| Error::new(ruby.get_inner(&ERROR), "invalid Zip archive"))?;
             let mut decoded = Vec::with_capacity(size.min(CAPACITY_HINT_MAX) as usize);
-            file.read_to_end(&mut decoded)
+            let most = bound.min(declared.unwrap_or(u64::MAX));
+            (&mut file)
+                .take(most.saturating_add(1))
+                .read_to_end(&mut decoded)
                 .map_err(|e| read_error(ruby, e))?;
             drop(file);
+            let produced = decoded.len() as u64;
+            if produced > most {
+                // More than its header said, or more than is allowed.
+                return Err(match declared {
+                    Some(size) if size <= bound => size_limit_error(ruby),
+                    _ => limit_error(
+                        "an entry with a size",
+                        produced.into_value_with(ruby),
+                        bound.into_value_with(ruby),
+                    ),
+                });
+            }
             Body::Buffered(Cursor::new(decoded))
         };
 
@@ -435,6 +598,14 @@ impl State {
                 }
                 status == Status::StreamEnd
             }
+            Body::Decode { decoder, .. } => {
+                out.resize(start + want, 0);
+                let n = decoder
+                    .read(&mut out[start..])
+                    .map_err(|e| read_error(ruby, e));
+                out.truncate(start + n.as_ref().map_or(0, |n| *n));
+                n? == 0
+            }
             Body::Buffered(c) => {
                 out.resize(start + want, 0);
                 let n = c.read(&mut out[start..]).map_err(|e| read_error(ruby, e))?;
@@ -442,6 +613,9 @@ impl State {
                 n == 0
             }
         };
+        if ended {
+            self.give_input_back(ruby)?;
+        }
         let current = self.current.as_mut().expect("checked above");
         let fresh = &out[start..];
         current.hasher.update(fresh);
@@ -455,6 +629,31 @@ impl State {
             self.finish_entry(ruby)?;
         }
         Ok(!fresh.is_empty() || !ended)
+    }
+
+    /// Takes the input back from the decoder of an entry whose data has
+    /// ended, past whatever of its compressed bytes the decoder left.
+    fn give_input_back(&mut self, ruby: &Ruby) -> Result<(), Error> {
+        let Some(current) = self.current.as_mut() else {
+            return Ok(());
+        };
+        if !matches!(current.body, Body::Decode { .. }) {
+            return Ok(());
+        }
+        let done = Body::Stored { remaining: 0 };
+        let Body::Decode { decoder, csize } = std::mem::replace(&mut current.body, done) else {
+            return Ok(());
+        };
+        let mut bytes = decoder.into_bytes();
+        let skipped = io::copy(&mut bytes, &mut io::sink());
+        let short = bytes.limit() > 0;
+        self.input = bytes.into_inner();
+        self.offset += csize;
+        skipped.map_err(|e| stream_error(ruby, e))?;
+        if short {
+            return Err(stream_error(ruby, io::ErrorKind::UnexpectedEof.into()));
+        }
+        Ok(())
     }
 
     /// The entry's data has ended: read its descriptor, if it has one, and
@@ -479,9 +678,22 @@ impl State {
             } else {
                 u64::from(u32::from_le_bytes(sizes[4..8].try_into().expect("4 bytes")))
             };
+            let enforce = self.enforce_size;
             let c = self.current.as_mut().expect("an entry in progress");
             c.crc = Some(crc);
             c.size = Some(size);
+            // More came out than the descriptor says. Without zip64 it
+            // holds the low 32 bits of the size, which some writers leave
+            // there for a larger entry.
+            let over = if zip64 {
+                c.produced > size
+            } else {
+                c.produced > size && c.produced & 0xFFFF_FFFF != size
+            };
+            if enforce && over {
+                c.finished = true;
+                return Err(size_limit_error(ruby));
+            }
         }
         let c = self.current.as_mut().expect("an entry in progress");
         c.finished = true;

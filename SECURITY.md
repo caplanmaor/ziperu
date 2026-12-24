@@ -58,12 +58,32 @@ where rubyzip leaves most of it to the caller:
 - **Zip bombs and resource limits.** `Ziperu.max_entries`,
   `Ziperu.max_total_size`, `Ziperu.max_entry_size` and
   `Ziperu.max_compression_ratio` make `File.open` and `InputStream.open`
-  raise `Ziperu::LimitError` before any entry is read. They are off by
-  default; set them in an application that accepts uploads. A tar
+  raise `Ziperu::LimitError` before any entry is read. `Ziperu.extract`
+  and `Ziperu.audit` apply those of `Ziperu::Limits::UPLOAD` unless
+  others are given or set; for every other entry point they are off by
+  default, so set them in an application that accepts uploads. A zip
+  read from a pipe (`streaming: true`) is held to them entry by entry as
+  it comes, including the entries that have to be decoded whole in
+  memory (LZMA, Deflate64, PPMd and encrypted ones): those are refused
+  on their header, before they are read. A tar
   archive has no directory to check up front, so there the limits are
   enforced as it is read, and the compression ratio is measured over the
   stream itself: a gzip bomb is stopped a few megabytes in. What came
   before the entry that broke a limit has been extracted by then.
+- **Knowing what was refused.** `Ziperu.extract` and
+  `Ziperu::Tar.extract_all` return a result that lists every entry left
+  out and why (`File#last_extraction` after an `extract_all`), so an
+  application need not read warnings to learn that an upload was
+  hostile. `unsafe: :raise` refuses such an archive whole with
+  `Ziperu::UnsafeArchiveError`: before anything is written for a zip, and
+  for a tar archive that can be read twice (a path, or an IO that
+  seeks); a tar archive from a pipe is refused at the entry, with what
+  came before it extracted. `Ziperu.audit` looks without extracting,
+  and answers for the archive wherever it might go: it is the stricter
+  of the two. A symlink that points outside is a finding there though an
+  extraction only makes links when asked, a name that climbs out with
+  `..` is one whatever the destination is called, and a broken limit is
+  one where an extraction raises.
 - **Duplicate names.** Several records under one name are all listed and
   readable, but a lookup by name finds the one a reader would, and only
   that one is written back. Writing two entries with the same name to one
@@ -73,7 +93,9 @@ where rubyzip leaves most of it to the caller:
   reserved device name. Without it, on Windows, an entry with a colon in
   its name is skipped with a warning: `a.txt:x` names a stream of
   `a.txt`, and would be written into a file the archive has no claim to,
-  and `C:x` a file in the current directory of drive C.
+  and `C:x` a file in the current directory of drive C. So is one named
+  for a device (`NUL`, `con.txt`, `sub/COM1`), which Windows opens as the
+  device in whatever directory it is asked for.
 - **Memory safety.** The core is Rust (the `zip` crate, 9.x) with the
   unsafe blocks confined to the Ruby boundary and documented; the suite
   runs under GC stress, valgrind (ruby_memcheck) and a resident-size
@@ -81,6 +103,21 @@ where rubyzip leaves most of it to the caller:
   Python's zipfile and tarfile and rubyzip. The tar fuzzer also extracts
   archives with hostile entries and corrupted bytes and checks that
   nothing lands, or leads, outside the destination.
+
+- **Files you did not ask for.** `allow:`, `max_depth:`,
+  `max_name_length:` and `nested_archives: false` say what an
+  application expects of an upload; an entry outside that is left out
+  and counted as unsafe, so `unsafe: :raise` and `Ziperu.audit` refuse
+  the archive. A file is judged by its name: `allow: %w[.png]` says
+  nothing about what is in a file called `.png`, and an archive inside
+  the archive is known only by its extension.
+- **Reading without extracting.** `Ziperu.each_entry` yields the data of
+  the regular files only, under the same limits, and gives no more of an
+  entry than it declares. Names it would not extract are not yielded.
+- **Time.** `timeout:` on `Ziperu.extract`, `Ziperu.audit` and
+  `Ziperu.each_entry` raises `Ziperu::TimeoutError` once the archive has
+  taken that long. It is Ruby's `Timeout`, so it is as prompt as an
+  exception from another thread is: within one buffer of native work.
 
 ## What it does not
 
@@ -102,7 +139,8 @@ where rubyzip leaves most of it to the caller:
   Use `AESEncrypter` for anything that matters.
 - **Decompression time.** The limits bound the output; a hostile archive
   can still take the CPU time its declared sizes allow. Bound the
-  declared total and run extraction in a worker with a timeout.
+  declared total and give `Ziperu.extract` a `timeout:`; only that and
+  `Ziperu.audit` and `Ziperu.each_entry` take one.
 - **Checksums on plain tar data.** An uncompressed `.tar` has no
   checksum on file contents, so damage there cannot be detected.
 - **Tar archives you write** carry the names you give them, `..` and
