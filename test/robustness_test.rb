@@ -431,11 +431,16 @@ class RobustnessTest < Minitest::Test
       zos.put_next_entry("a.txt")
       zos << data
     end
-    bytes = sink.string
+    # Bytes, whatever encoding the StringIO gave its string (UTF-8 on
+    # Ruby 3.1, where an index would count characters).
+    bytes = sink.string.b
     at = bytes.rindex("PK\x07\x08".b)
     refute_nil at, "the entry has a data descriptor"
-    # Signature, CRC, then the two sizes, eight bytes each.
-    assert_equal data.bytesize, bytes[at + 16, 8].unpack1("Q<")
+    # Signature, CRC, then the two sizes: eight bytes each for a zip64
+    # entry, four each otherwise, with the central directory after them.
+    wide = bytes[at + 16, 4] != "PK\x01\x02".b
+    place, width, packing = wide ? [at + 16, 8, "Q<"] : [at + 12, 4, "V"]
+    assert_equal data.bytesize, bytes[place, width].unpack1(packing)
     read = lambda do |archive|
       piped(archive) do |pipe|
         Ziperu::InputStream.open(pipe, streaming: true) do |is|
@@ -446,7 +451,7 @@ class RobustnessTest < Minitest::Test
     end
     assert_equal data, read.call(bytes)
     forged = bytes.dup
-    forged[at + 16, 8] = [10].pack("Q<")
+    forged[place, width] = [10].pack(packing)
     assert_raises(Ziperu::Error) { read.call(forged) }
   end
 
