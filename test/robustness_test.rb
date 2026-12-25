@@ -319,8 +319,10 @@ class RobustnessTest < Minitest::Test
         assert_equal "noise.bin", entry.name
         assert_equal noise.byteslice(0, 100), is.read(100)
         # The entry cannot be compressed, so a decoder that had read it
-        # whole would have taken all of it from the IO by now.
-        assert_operator io.taken, :<, noise.bytesize / 2, "#{label} is read as it is needed"
+        # whole would have taken all of it from the IO by now. Not asked
+        # of the small entry a stressed run has: that is one bzip2 block,
+        # which is read whole before any of it can be given.
+        assert_operator io.taken, :<, noise.bytesize / 2, "#{label} is read as it is needed" unless STRESSED
         rest = +"".b
         while (chunk = is.read(65_536))
           rest << chunk
