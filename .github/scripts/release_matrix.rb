@@ -14,16 +14,40 @@
 #   ruby .github/scripts/release_matrix.rb --write   # rewrite the snapshot
 
 require "json"
+require "net/http"
 
 SNAPSHOT = File.expand_path("../release-matrix.json", __dir__)
-# The gemspec promises 3.1 and up; fetch-ci-data's stable set starts at the
-# oldest Ruby still maintained, so the end-of-life minors are added here.
-EOL_RUBIES = %w[3.1 3.2].freeze
+# The gemspec promises 3.1 and up; fetch-ci-data's stable set leaves out the
+# minors that are end-of-life (3.1, 3.2) or get security fixes only (3.3),
+# so they are added here.
+OLDER_RUBIES = %w[3.1 3.2 3.3].freeze
+# Rubies that are out but that the cross-build images cannot build for yet,
+# with the rb_sys release (whose version is the images' tag) that was found
+# lacking. A hold lasts until a newer rb_sys is released; then the Ruby is
+# reported as drift again, to be adopted or held anew.
+#
+# 4.1: the 0.9.130 images stop at 4.0. The unreleased ones hold
+# 4.1.0-preview1, of another ABI (oxidize-rb/rb-sys issue 819), and the
+# extensions they build for macOS abort on the first call (issue 820).
+HELD_RUBIES = { "4.1" => "0.9.130" }.freeze
+
+def latest_rb_sys
+  body = Net::HTTP.get(URI("https://rubygems.org/api/v1/versions/rb_sys/latest.json"))
+  Gem::Version.new(JSON.parse(body).fetch("version"))
+end
 
 data = JSON.parse(ENV.fetch("CI_DATA"))
+offered = data.fetch("stable-ruby-versions")
+waiting = HELD_RUBIES.slice(*offered)
+unless waiting.empty?
+  latest = latest_rb_sys
+  waiting = waiting.select { |_, lacking| latest <= Gem::Version.new(lacking) }
+end
+waiting.each { |ruby, lacking| puts "Ruby #{ruby} is held: the rb_sys #{lacking} images cannot build for it" }
+
 live = {
   "platforms" => data.fetch("supported-ruby-platforms").sort,
-  "rubies"    => (EOL_RUBIES | data.fetch("stable-ruby-versions")).sort_by { |v| v.split(".").map(&:to_i) }
+  "rubies"    => ((OLDER_RUBIES | offered) - waiting.keys).sort_by { |v| v.split(".").map(&:to_i) }
 }
 
 if ARGV.include?("--write")

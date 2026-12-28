@@ -129,7 +129,11 @@ Which platforms and Rubies a release builds is a committed snapshot,
 patch release ships exactly what the release before it did. The weekly
 [release-matrix.yml](../.github/workflows/release-matrix.yml) run fails
 when upstream offers something the snapshot lacks (a new Ruby, say) or
-has dropped something it has. To adopt the change, in a minor release:
+has dropped something it has. A Ruby the cross-build images cannot build
+for yet is listed in `HELD_RUBIES` in
+[release_matrix.rb](../.github/scripts/release_matrix.rb), and is not
+reported until a newer rb_sys is released. To adopt a change, in a minor
+release:
 
     CI_DATA='<the fetch-ci-data JSON from that run>' ruby .github/scripts/release_matrix.rb --write
 

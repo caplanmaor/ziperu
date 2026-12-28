@@ -418,6 +418,9 @@ test suite makes of ziperu is in [COMPAT.md](COMPAT.md).
 
 - **Ruby 3.3 to 4.0** are supported and tested on Linux, macOS and Windows.
   3.1 and 3.2 still get binaries, best effort.
+- **Ruby 4.1** is tested too, but has no binaries yet: the cross-build
+  images do not carry it. Until they do, it installs the source gem, which
+  builds with Rust 1.88+.
 - **Precompiled** for x86_64 and aarch64 Linux (glibc and musl; musl needs
   `libgcc`), Intel and Apple Silicon macOS, and x64 and arm64 Windows.
   Elsewhere the source gem builds with Rust 1.88+.
